@@ -58,6 +58,98 @@ static inline void prefetch_weight_row(const void* start_ptr, int64_t num_blocks
     }
 }
 
+// Scalar Q8_0·F32 dot product with the per-block horizontal reduce HOISTED OUT of the
+// K-block loop. The baseline (compute_block_dot_product_q8_0 in block_ops.h) pays, on
+// EVERY 32-element block, a ~7-instruction horizontal reduce plus a mask save/restore
+// and an accumulator init — all pure per-block overhead, since the 8-wide packed MAC
+// already dequants int8->f32 for free inside fmadd.ps.
+//
+// Here a SINGLE 8-wide packed accumulator (f10) persists across ALL K-blocks. The whole
+// K loop lives inside one asm block so f10 stays live (separate asm statements would let
+// the compiler treat f10 as clobbered between them). Per block we accumulate the four
+// raw int8*b chunks into a per-block temp (f13), then fold in the block's Q8_0 scale with
+// ONE vector fmadd (f10 += f13 * scale_broadcast) — no per-block reduce. After all blocks,
+// ONE horizontal reduce -> scalar. Mask save/set and gather-pattern load are hoisted too.
+//
+// The per-block scale does NOT force a per-block reduce: because the accumulator is a
+// vector, scaling is a per-lane fmadd folded into the persistent accumulator, and the
+// single final reduce yields Σ_blocks scale_b * Σ_lane(chunkacc_b) — mathematically the
+// same sum as the baseline, differing only in f32 rounding order (per-lane-across-blocks
+// vs reduce-then-scalar-add), which keeps max_abs tight.
+#define Q8_SCALAR_MAX_KB 256   // stack scale buffer cap (K<=8192); larger K -> block fallback
+
+static inline __attribute__((always_inline))
+float dot_q8_0_row_hoisted(const block_q8_0* q_row, const float* b_col, int64_t K_blocks) {
+    // Per-hart STACK buffer of the per-block f16 scales (NOT static .bss). fp16->fp32 is
+    // done once per block here, exactly as the baseline did per block — no extra work.
+    float scales[Q8_SCALAR_MAX_KB];
+    for (int64_t kb = 0; kb < K_blocks; kb++)
+        scales[kb] = fp16_to_fp32(q_row[kb].d);
+
+    static const int32_t gather_pattern[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+
+    unsigned long temp_mask;
+    __asm__ volatile("mova.x.m %0" : "=r"(temp_mask));   // save mask (hoisted, once)
+    __asm__ volatile("mov.m.x m0, x0, 0xFF");            // enable all 8 lanes (hoisted)
+
+    float result;
+    __asm__ __volatile__(
+        "flw.ps  f31, %[gather]\n\t"       // gather byte offsets {0..7} (hoisted)
+        "fbci.pi f10, 0\n\t"               // persistent 8-wide accumulator = 0 (hoisted)
+        "mv   t0, %[qs]\n\t"               // t0 = &block[0].qs[0]  (stride 34B/block)
+        "mv   t1, %[b]\n\t"                // t1 = b column base     (stride 128B/block)
+        "mv   t2, %[sc]\n\t"               // t2 = scales base       (stride 4B/block)
+        "mv   t3, %[kb]\n\t"               // t3 = block counter
+        "beqz t3, 2f\n\t"
+        "1:\n\t"
+        "lw       t4, 0(t2)\n\t"           // raw f32 bits of this block's scale
+        "fbcx.ps  f14, t4\n\t"             // broadcast scale to all 8 lanes
+        "fbci.pi  f13, 0\n\t"              // per-block temp accumulator = 0
+        "flw.ps   f12, 0(t1)\n\t"          // chunk 0: 8 B floats
+        "fgb.ps   f11, f31(t0)\n\t"        //          gather 8 int8 weights
+        "fcvt.ps.pw f11, f11\n\t"          //          int8 -> f32
+        "fmadd.ps f13, f11, f12, f13\n\t"  //          temp += a*b
+        "flw.ps   f12, 32(t1)\n\t"         // chunk 1
+        "addi     t5, t0, 8\n\t"
+        "fgb.ps   f11, f31(t5)\n\t"
+        "fcvt.ps.pw f11, f11\n\t"
+        "fmadd.ps f13, f11, f12, f13\n\t"
+        "flw.ps   f12, 64(t1)\n\t"         // chunk 2
+        "addi     t5, t0, 16\n\t"
+        "fgb.ps   f11, f31(t5)\n\t"
+        "fcvt.ps.pw f11, f11\n\t"
+        "fmadd.ps f13, f11, f12, f13\n\t"
+        "flw.ps   f12, 96(t1)\n\t"         // chunk 3
+        "addi     t5, t0, 24\n\t"
+        "fgb.ps   f11, f31(t5)\n\t"
+        "fcvt.ps.pw f11, f11\n\t"
+        "fmadd.ps f13, f11, f12, f13\n\t"
+        "fmadd.ps f10, f13, f14, f10\n\t"  // persistent += scale * per-block temp
+        "addi t0, t0, 34\n\t"              // advance: next block (sizeof(block_q8_0)=34)
+        "addi t1, t1, 128\n\t"             // next 32 floats
+        "addi t2, t2, 4\n\t"               // next scale
+        "addi t3, t3, -1\n\t"
+        "bnez t3, 1b\n\t"
+        "2:\n\t"
+        // ONE horizontal reduce of the persistent accumulator -> scalar (hoisted).
+        "fswizz.ps f1, f10, 0xB1\n\t"      // e0<->e1, e2<->e3
+        "fadd.ps   f2, f10, f1, rne\n\t"
+        "fswizz.ps f3, f2, 0x4E\n\t"       // e0,e1 <-> e2,e3
+        "fadd.ps   f4, f2, f3, rne\n\t"
+        "fmvz.x.ps t0, f4, 4\n\t"          // sum the two 128b halves
+        "fbcx.ps   f5, t0\n\t"
+        "fadd.ps   %[out], f4, f5, rne\n\t"
+        : [out] "=f"(result)
+        : [gather] "m"(*(const int32_t(*)[8])gather_pattern),
+          [qs] "r"(q_row->qs), [b] "r"(b_col), [sc] "r"(scales), [kb] "r"(K_blocks)
+        : "t0", "t1", "t2", "t3", "t4", "t5", "memory",
+          "f1", "f2", "f3", "f4", "f5", "f10", "f11", "f12", "f13", "f14", "f31"
+    );
+
+    __asm__ volatile("mova.m.x %0" :: "r"(temp_mask));   // restore mask (hoisted, once)
+    return result;
+}
+
 int entry_point(struct ggml_et_binary_params* params, void* env) {
     uint64_t hart_id = get_hart_id();
     const int64_t stride_m = 2048;
@@ -110,12 +202,21 @@ int entry_point(struct ggml_et_binary_params* params, void* env) {
                 for (int64_t m = hart_id; m < M; m += stride_m) {
                     // src0 is Q8_0 blocks, row pointer moves by nb01
                     const block_q8_0* q_row = (const block_q8_0*)(src0_ptr2 + m * nb01);
-                    float sum = 0.0f;
+                    float sum;
 
-                    for (int64_t kb = 0; kb < K_blocks; kb++) {
-                        // q_row is a pointer to blocks, so + kb moves by sizeof(block_q8_0)
-                        // b_col is float*, so we move 32 elements (kb << 5)
-                        sum += compute_block_dot_product_q8_0(q_row + kb, b_col_base + (kb << 5));
+                    if (K_blocks <= Q8_SCALAR_MAX_KB) {
+                        // Hoisted-reduce path: one horizontal reduce for the whole dot
+                        // product instead of one per 32-element block.
+                        sum = dot_q8_0_row_hoisted(q_row, b_col_base, K_blocks);
+                    } else {
+                        // Fallback for K > 8192 (scale buffer would overflow): original
+                        // per-block reduce. Not reached by any SmolVLM2 shape.
+                        sum = 0.0f;
+                        for (int64_t kb = 0; kb < K_blocks; kb++) {
+                            // q_row is a pointer to blocks, so + kb moves by sizeof(block_q8_0)
+                            // b_col is float*, so we move 32 elements (kb << 5)
+                            sum += compute_block_dot_product_q8_0(q_row + kb, b_col_base + (kb << 5));
+                        }
                     }
 
                     // Store result in dst[m, n, i2, i3]
