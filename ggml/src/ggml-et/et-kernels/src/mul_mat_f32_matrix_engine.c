@@ -109,36 +109,36 @@ int entry_point(struct ggml_et_binary_params* params, void* env) {
         // N edge: last tile may have fewer than 16 rows
         const int64_t n_cur = (nb + TILE <= N) ? TILE : (N - nb);
 
-        // Accumulate across K (always full 16-wide chunks)
+        // Accumulate across K (always full 16-wide chunks), double-buffered:
+        // B(kb+1)'s transpose load issues while kb's FMA runs (hides the B load
+        // latency behind the MAC). SCP map: A@0-15 (single: its load is exposed,
+        // 48-line budget), B0@16-31 / B1@32-47 alternating on load id 1.
+        tensor_load(
+            false, false,
+            0,                                                          // SCP line 0
+            0,                                                          // plain load
+            0,
+            (uint64_t)(src1_batch + nb * nb1_1 + 0 * sizeof(float)),
+            0,
+            n_cur - 1,                                                  // N edge
+            (uint64_t)nb1_1,
+            0
+        );
+        tensor_load(
+            false, false,
+            TILE,                                                       // SCP line 16
+            7,                                                          // 111 -> TensorLoadTranspose32
+            0,
+            (uint64_t)(src0_batch + mb * nb1_0 + 0 * sizeof(float)),
+            0,
+            TILE - 1,
+            (uint64_t)nb1_0,
+            1
+        );
+
         for (int64_t kb = 0; kb < K; kb += TILE) {
-            // A = src1[nb:nb+n_cur-1][kb:kb+15] -> SCP 0:n_cur-1
-            tensor_load(
-                false, false,
-                0,                                                          // SCP line 0
-                0,                                                          // plain load
-                0,
-                (uint64_t)(src1_batch + nb * nb1_1 + kb * sizeof(float)),
-                0,
-                n_cur - 1,                                                  // N edge
-                (uint64_t)nb1_1,
-                0
-            );
-
-            // B = transpose(src0[mb:mb+15][kb:kb+15]) -> SCP 16:31
-            tensor_load(
-                false, false,
-                TILE,                                                       // SCP line 16
-                7,                                                          // 111 -> TensorLoadTranspose32
-                0,
-                (uint64_t)(src0_batch + mb * nb1_0 + kb * sizeof(float)),
-                0,
-                TILE - 1,                                                   // always 16 K elements
-                (uint64_t)nb1_0,
-                1
-            );
-
-            tensor_wait(TENSOR_LOAD_WAIT_0);
-            tensor_wait(TENSOR_LOAD_WAIT_1);
+            tensor_wait(TENSOR_LOAD_WAIT_1);                            // B(kb) (hidden)
+            tensor_wait(TENSOR_LOAD_WAIT_0);                            // A(kb)
 
             tensor_fma(
                 false,
@@ -148,7 +148,7 @@ int entry_point(struct ggml_et_binary_params* params, void* env) {
                 0,
                 false, false, false,
                 false,
-                TILE,           // BSTART=16
+                (uint64_t)(((kb / TILE) & 1) ? 2 * TILE : TILE),  // BSTART=16/32 alternating
                 0,              // ASTART=0
                 0,              // TensorFMA32
                 (kb == 0)       // first pass: overwrite; else: accumulate
@@ -159,7 +159,38 @@ int entry_point(struct ggml_et_binary_params* params, void* env) {
             // XXX: This also means that if the compiler tried to carry any FP value across tensor_fma
             //      without spilling - it breaks.
 
+            // Issue B(kb+1) into the OTHER B buffer while the FMA runs.
+            if (kb + TILE < K) {
+                tensor_load(
+                    false, false,
+                    (uint64_t)(((kb / TILE) & 1) ? TILE : 2 * TILE),     // alt B buffer
+                    7,                                                  // TensorLoadTranspose32
+                    0,
+                    (uint64_t)(src0_batch + mb * nb1_0 + (kb + TILE) * sizeof(float)),
+                    0,
+                    TILE - 1,
+                    (uint64_t)nb1_0,
+                    1
+                );
+            }
+
             tensor_wait(TENSOR_FMA_WAIT);
+
+            // A is single-buffered: its next load can only issue once the FMA
+            // that reads it has completed (exposed load — 48-line SCP budget).
+            if (kb + TILE < K) {
+                tensor_load(
+                    false, false,
+                    0,
+                    0,
+                    0,
+                    (uint64_t)(src1_batch + nb * nb1_1 + (kb + TILE) * sizeof(float)),
+                    0,
+                    n_cur - 1,
+                    (uint64_t)nb1_1,
+                    0
+                );
+            }
         }
 
         // Store n_cur rows x 64 bytes
