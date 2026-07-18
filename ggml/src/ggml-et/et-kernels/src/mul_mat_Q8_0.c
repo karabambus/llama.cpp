@@ -302,6 +302,239 @@ void dot_q8_0_row4_n4(const block_q8_0* q_row,
     out[0] = r0; out[1] = r1; out[2] = r2; out[3] = r3;
 }
 
+// N=8 register-blocked variant: one weight row against EIGHT activation columns.
+// Same accumulation sequence per output as the N=4/single-column paths (bit-identical);
+// amortizes the weight gather+convert 8-fold. Register map (one asm block): accs
+// f10,f15-f21; per-block temps f2,f5-f9,f22,f23; f11 weight chunk; f12 act chunk;
+// f14 scale broadcast; f31 gather pattern; f0/f1/f3/f4 reduce scratch. t0 = weight
+// ptr, t1-t6/a2/a3 = eight act ptrs, a4 = scale ptr, a5 = block counter, a0/a1 temps.
+static inline __attribute__((always_inline))
+void dot_q8_0_row8_n8(const block_q8_0* q_row,
+                      const float* b0, const float* b1, const float* b2, const float* b3,
+                      const float* b4, const float* b5, const float* b6, const float* b7,
+                      int64_t K_blocks, float out[8]) {
+    float scales[Q8_SCALAR_MAX_KB];
+    for (int64_t kb = 0; kb < K_blocks; kb++)
+        scales[kb] = fp16_to_fp32(q_row[kb].d);
+
+    static const int32_t gather_pattern[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+
+    unsigned long temp_mask;
+    __asm__ volatile("mova.x.m %0" : "=r"(temp_mask));
+    __asm__ volatile("mov.m.x m0, x0, 0xFF");
+
+    float r0, r1, r2, r3, r4, r5, r6, r7;
+    __asm__ __volatile__(
+        "flw.ps  f31, %[gather]\n\t"
+        "fbci.pi f10, 0\n\t"
+        "fbci.pi f15, 0\n\t"
+        "fbci.pi f16, 0\n\t"
+        "fbci.pi f17, 0\n\t"
+        "fbci.pi f18, 0\n\t"
+        "fbci.pi f19, 0\n\t"
+        "fbci.pi f20, 0\n\t"
+        "fbci.pi f21, 0\n\t"
+        "mv   t0, %[qs]\n\t"
+        "mv   t1, %[b0]\n\t"
+        "mv   t2, %[b1]\n\t"
+        "mv   t3, %[b2]\n\t"
+        "mv   t4, %[b3]\n\t"
+        "mv   t5, %[b4]\n\t"
+        "mv   t6, %[b5]\n\t"
+        "mv   a2, %[b6]\n\t"
+        "mv   a3, %[b7]\n\t"
+        "mv   a4, %[sc]\n\t"
+        "mv   a5, %[kb]\n\t"
+        "beqz a5, 2f\n\t"
+        "1:\n\t"
+        "lw       a0, 0(a4)\n\t"
+        "fbcx.ps  f14, a0\n\t"
+        "fbci.pi  f2, 0\n\t"
+        "fbci.pi  f5, 0\n\t"
+        "fbci.pi  f6, 0\n\t"
+        "fbci.pi  f7, 0\n\t"
+        "fbci.pi  f8, 0\n\t"
+        "fbci.pi  f9, 0\n\t"
+        "fbci.pi  f22, 0\n\t"
+        "fbci.pi  f23, 0\n\t"
+        // chunk 0 (bytes 0-7 of the block); act loads software-pipelined on
+        // f12/f13 so each fmadd trails its flw by ~2 instr (hides load latency)
+        "fgb.ps   f11, f31(t0)\n\t"
+        "fcvt.ps.pw f11, f11\n\t"
+        "flw.ps   f12, 0(t1)\n\t"
+        "flw.ps   f13, 0(t2)\n\t"
+        "fmadd.ps f2, f11, f12, f2\n\t"
+        "flw.ps   f12, 0(t3)\n\t"
+        "fmadd.ps f5, f11, f13, f5\n\t"
+        "flw.ps   f13, 0(t4)\n\t"
+        "fmadd.ps f6, f11, f12, f6\n\t"
+        "flw.ps   f12, 0(t5)\n\t"
+        "fmadd.ps f7, f11, f13, f7\n\t"
+        "flw.ps   f13, 0(t6)\n\t"
+        "fmadd.ps f8, f11, f12, f8\n\t"
+        "flw.ps   f12, 0(a2)\n\t"
+        "fmadd.ps f9, f11, f13, f9\n\t"
+        "flw.ps   f13, 0(a3)\n\t"
+        "fmadd.ps f22, f11, f12, f22\n\t"
+        "fmadd.ps f23, f11, f13, f23\n\t"
+        // chunk 1 (bytes 8-15)
+        "addi     a1, t0, 8\n\t"
+        "fgb.ps   f11, f31(a1)\n\t"
+        "fcvt.ps.pw f11, f11\n\t"
+        "flw.ps   f12, 32(t1)\n\t"
+        "flw.ps   f13, 32(t2)\n\t"
+        "fmadd.ps f2, f11, f12, f2\n\t"
+        "flw.ps   f12, 32(t3)\n\t"
+        "fmadd.ps f5, f11, f13, f5\n\t"
+        "flw.ps   f13, 32(t4)\n\t"
+        "fmadd.ps f6, f11, f12, f6\n\t"
+        "flw.ps   f12, 32(t5)\n\t"
+        "fmadd.ps f7, f11, f13, f7\n\t"
+        "flw.ps   f13, 32(t6)\n\t"
+        "fmadd.ps f8, f11, f12, f8\n\t"
+        "flw.ps   f12, 32(a2)\n\t"
+        "fmadd.ps f9, f11, f13, f9\n\t"
+        "flw.ps   f13, 32(a3)\n\t"
+        "fmadd.ps f22, f11, f12, f22\n\t"
+        "fmadd.ps f23, f11, f13, f23\n\t"
+        // chunk 2 (bytes 16-23)
+        "addi     a1, t0, 16\n\t"
+        "fgb.ps   f11, f31(a1)\n\t"
+        "fcvt.ps.pw f11, f11\n\t"
+        "flw.ps   f12, 64(t1)\n\t"
+        "flw.ps   f13, 64(t2)\n\t"
+        "fmadd.ps f2, f11, f12, f2\n\t"
+        "flw.ps   f12, 64(t3)\n\t"
+        "fmadd.ps f5, f11, f13, f5\n\t"
+        "flw.ps   f13, 64(t4)\n\t"
+        "fmadd.ps f6, f11, f12, f6\n\t"
+        "flw.ps   f12, 64(t5)\n\t"
+        "fmadd.ps f7, f11, f13, f7\n\t"
+        "flw.ps   f13, 64(t6)\n\t"
+        "fmadd.ps f8, f11, f12, f8\n\t"
+        "flw.ps   f12, 64(a2)\n\t"
+        "fmadd.ps f9, f11, f13, f9\n\t"
+        "flw.ps   f13, 64(a3)\n\t"
+        "fmadd.ps f22, f11, f12, f22\n\t"
+        "fmadd.ps f23, f11, f13, f23\n\t"
+        // chunk 3 (bytes 24-31)
+        "addi     a1, t0, 24\n\t"
+        "fgb.ps   f11, f31(a1)\n\t"
+        "fcvt.ps.pw f11, f11\n\t"
+        "flw.ps   f12, 96(t1)\n\t"
+        "flw.ps   f13, 96(t2)\n\t"
+        "fmadd.ps f2, f11, f12, f2\n\t"
+        "flw.ps   f12, 96(t3)\n\t"
+        "fmadd.ps f5, f11, f13, f5\n\t"
+        "flw.ps   f13, 96(t4)\n\t"
+        "fmadd.ps f6, f11, f12, f6\n\t"
+        "flw.ps   f12, 96(t5)\n\t"
+        "fmadd.ps f7, f11, f13, f7\n\t"
+        "flw.ps   f13, 96(t6)\n\t"
+        "fmadd.ps f8, f11, f12, f8\n\t"
+        "flw.ps   f12, 96(a2)\n\t"
+        "fmadd.ps f9, f11, f13, f9\n\t"
+        "flw.ps   f13, 96(a3)\n\t"
+        "fmadd.ps f22, f11, f12, f22\n\t"
+        "fmadd.ps f23, f11, f13, f23\n\t"
+        // fold the block scale into the persistent accumulators
+        "fmadd.ps f10, f2, f14, f10\n\t"
+        "fmadd.ps f15, f5, f14, f15\n\t"
+        "fmadd.ps f16, f6, f14, f16\n\t"
+        "fmadd.ps f17, f7, f14, f17\n\t"
+        "fmadd.ps f18, f8, f14, f18\n\t"
+        "fmadd.ps f19, f9, f14, f19\n\t"
+        "fmadd.ps f20, f22, f14, f20\n\t"
+        "fmadd.ps f21, f23, f14, f21\n\t"
+        "addi t0, t0, 34\n\t"
+        "addi t1, t1, 128\n\t"
+        "addi t2, t2, 128\n\t"
+        "addi t3, t3, 128\n\t"
+        "addi t4, t4, 128\n\t"
+        "addi t5, t5, 128\n\t"
+        "addi t6, t6, 128\n\t"
+        "addi a2, a2, 128\n\t"
+        "addi a3, a3, 128\n\t"
+        "addi a4, a4, 4\n\t"
+        "addi a5, a5, -1\n\t"
+        "bnez a5, 1b\n\t"
+        "2:\n\t"
+        // eight horizontal reduces (same sequence as the single-column path)
+        "fswizz.ps f0, f10, 0xB1\n\t"
+        "fadd.ps   f1, f10, f0, rne\n\t"
+        "fswizz.ps f0, f1, 0x4E\n\t"
+        "fadd.ps   f1, f1, f0, rne\n\t"
+        "fmvz.x.ps a0, f1, 4\n\t"
+        "fbcx.ps   f0, a0\n\t"
+        "fadd.ps   %[o0], f1, f0, rne\n\t"
+        "fswizz.ps f0, f15, 0xB1\n\t"
+        "fadd.ps   f1, f15, f0, rne\n\t"
+        "fswizz.ps f0, f1, 0x4E\n\t"
+        "fadd.ps   f1, f1, f0, rne\n\t"
+        "fmvz.x.ps a0, f1, 4\n\t"
+        "fbcx.ps   f0, a0\n\t"
+        "fadd.ps   %[o1], f1, f0, rne\n\t"
+        "fswizz.ps f0, f16, 0xB1\n\t"
+        "fadd.ps   f1, f16, f0, rne\n\t"
+        "fswizz.ps f0, f1, 0x4E\n\t"
+        "fadd.ps   f1, f1, f0, rne\n\t"
+        "fmvz.x.ps a0, f1, 4\n\t"
+        "fbcx.ps   f0, a0\n\t"
+        "fadd.ps   %[o2], f1, f0, rne\n\t"
+        "fswizz.ps f0, f17, 0xB1\n\t"
+        "fadd.ps   f1, f17, f0, rne\n\t"
+        "fswizz.ps f0, f1, 0x4E\n\t"
+        "fadd.ps   f1, f1, f0, rne\n\t"
+        "fmvz.x.ps a0, f1, 4\n\t"
+        "fbcx.ps   f0, a0\n\t"
+        "fadd.ps   %[o3], f1, f0, rne\n\t"
+        "fswizz.ps f0, f18, 0xB1\n\t"
+        "fadd.ps   f1, f18, f0, rne\n\t"
+        "fswizz.ps f0, f1, 0x4E\n\t"
+        "fadd.ps   f1, f1, f0, rne\n\t"
+        "fmvz.x.ps a0, f1, 4\n\t"
+        "fbcx.ps   f0, a0\n\t"
+        "fadd.ps   %[o4], f1, f0, rne\n\t"
+        "fswizz.ps f0, f19, 0xB1\n\t"
+        "fadd.ps   f1, f19, f0, rne\n\t"
+        "fswizz.ps f0, f1, 0x4E\n\t"
+        "fadd.ps   f1, f1, f0, rne\n\t"
+        "fmvz.x.ps a0, f1, 4\n\t"
+        "fbcx.ps   f0, a0\n\t"
+        "fadd.ps   %[o5], f1, f0, rne\n\t"
+        "fswizz.ps f0, f20, 0xB1\n\t"
+        "fadd.ps   f1, f20, f0, rne\n\t"
+        "fswizz.ps f0, f1, 0x4E\n\t"
+        "fadd.ps   f1, f1, f0, rne\n\t"
+        "fmvz.x.ps a0, f1, 4\n\t"
+        "fbcx.ps   f0, a0\n\t"
+        "fadd.ps   %[o6], f1, f0, rne\n\t"
+        "fswizz.ps f0, f21, 0xB1\n\t"
+        "fadd.ps   f1, f21, f0, rne\n\t"
+        "fswizz.ps f0, f1, 0x4E\n\t"
+        "fadd.ps   f1, f1, f0, rne\n\t"
+        "fmvz.x.ps a0, f1, 4\n\t"
+        "fbcx.ps   f0, a0\n\t"
+        "fadd.ps   %[o7], f1, f0, rne\n\t"
+        : [o0] "=f"(r0), [o1] "=f"(r1), [o2] "=f"(r2), [o3] "=f"(r3),
+          [o4] "=f"(r4), [o5] "=f"(r5), [o6] "=f"(r6), [o7] "=f"(r7)
+        : [gather] "m"(*(const int32_t(*)[8])gather_pattern),
+          [qs] "r"(q_row->qs),
+          [b0] "r"(b0), [b1] "r"(b1), [b2] "r"(b2), [b3] "r"(b3),
+          [b4] "r"(b4), [b5] "r"(b5), [b6] "r"(b6), [b7] "r"(b7),
+          [sc] "r"(scales), [kb] "r"(K_blocks)
+        : "t0", "t1", "t2", "t3", "t4", "t5", "t6", "a0", "a1", "a2", "a3",
+          "a4", "a5", "memory",
+          "f0", "f1", "f2", "f5", "f6", "f7", "f8", "f9",
+          "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19",
+          "f20", "f21", "f22", "f23", "f31"
+    );
+
+    __asm__ volatile("mova.m.x %0" :: "r"(temp_mask));
+    out[0] = r0; out[1] = r1; out[2] = r2; out[3] = r3;
+    out[4] = r4; out[5] = r5; out[6] = r6; out[7] = r7;
+}
+
 int entry_point(struct ggml_et_binary_params* params, void* env) {
     uint64_t hart_id = get_hart_id();
     const int64_t stride_m = 2048;
@@ -348,6 +581,43 @@ int entry_point(struct ggml_et_binary_params* params, void* env) {
             char* dst_ptr2       = dst_ptr3 + i2 * nbd2;
 
             int64_t n = 0;
+            for (; n + 8 <= N; n += 8) {
+                // Eight activation columns share each weight gather (N=8 blocking)
+                const float* b0 = (const float*)(src1_ptr2 + n * nb11);
+                const float* b1 = (const float*)(src1_ptr2 + (n + 1) * nb11);
+                const float* b2 = (const float*)(src1_ptr2 + (n + 2) * nb11);
+                const float* b3 = (const float*)(src1_ptr2 + (n + 3) * nb11);
+                const float* b4 = (const float*)(src1_ptr2 + (n + 4) * nb11);
+                const float* b5 = (const float*)(src1_ptr2 + (n + 5) * nb11);
+                const float* b6 = (const float*)(src1_ptr2 + (n + 6) * nb11);
+                const float* b7 = (const float*)(src1_ptr2 + (n + 7) * nb11);
+
+                for (int64_t m = hart_id; m < M; m += stride_m) {
+                    const block_q8_0* q_row = (const block_q8_0*)(src0_ptr2 + m * nb01);
+                    float sums[8];
+
+                    if (K_blocks <= Q8_SCALAR_MAX_KB) {
+                        dot_q8_0_row8_n8(q_row, b0, b1, b2, b3, b4, b5, b6, b7,
+                                         K_blocks, sums);
+                    } else {
+                        // Fallback for K > 8192: per-column original dots.
+                        const float* bcols[8] = {b0, b1, b2, b3, b4, b5, b6, b7};
+                        for (int c = 0; c < 8; c++) {
+                            float sum = 0.0f;
+                            for (int64_t kb = 0; kb < K_blocks; kb++) {
+                                sum += compute_block_dot_product_q8_0(q_row + kb,
+                                                                      bcols[c] + (kb << 5));
+                            }
+                            sums[c] = sum;
+                        }
+                    }
+
+                    for (int c = 0; c < 8; c++) {
+                        float* dst_entry = (float*)(dst_ptr2 + (n + c) * nbd1 + m * sizeof(float));
+                        atomic_store_f32((volatile float*)dst_entry, sums[c]);
+                    }
+                }
+            }
             for (; n + 4 <= N; n += 4) {
                 // Four activation columns share each weight gather (N=4 blocking)
                 const float* b0 = (const float*)(src1_ptr2 + n * nb11);
