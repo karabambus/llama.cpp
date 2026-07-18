@@ -150,6 +150,158 @@ float dot_q8_0_row_hoisted(const block_q8_0* q_row, const float* b_col, int64_t 
     return result;
 }
 
+// N=4 register-blocked variant of dot_q8_0_row_hoisted: one weight row against
+// FOUR activation columns. The per-block weight gather+convert (fgb.ps/fcvt.ps.pw)
+// is issued ONCE and its result feeds four fmadd chains — the dominant per-block
+// cost is amortized 4-fold. Each output keeps the exact accumulation sequence of
+// the single-column path (same block order, same per-lane order), so results are
+// bit-identical to dot_q8_0_row_hoisted. The scale pre-pass also amortizes 4x.
+//
+// Register map (one asm block, K loop entirely inside): f10/f15/f16/f17 = the
+// four persistent 8-lane accumulators; f5-f8 = per-block temps; f11 = weight
+// chunk; f12 = activation chunk; f14 = scale broadcast; f31 = gather pattern;
+// f1-f4 = reduce scratch. t0 = weight ptr, t1-t4 = four act ptrs, t5 = scale
+// ptr, t6 = block counter, a0/a1 = temps.
+static inline __attribute__((always_inline))
+void dot_q8_0_row4_n4(const block_q8_0* q_row,
+                      const float* b0, const float* b1, const float* b2, const float* b3,
+                      int64_t K_blocks, float out[4]) {
+    float scales[Q8_SCALAR_MAX_KB];
+    for (int64_t kb = 0; kb < K_blocks; kb++)
+        scales[kb] = fp16_to_fp32(q_row[kb].d);
+
+    static const int32_t gather_pattern[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+
+    unsigned long temp_mask;
+    __asm__ volatile("mova.x.m %0" : "=r"(temp_mask));
+    __asm__ volatile("mov.m.x m0, x0, 0xFF");
+
+    float r0, r1, r2, r3;
+    __asm__ __volatile__(
+        "flw.ps  f31, %[gather]\n\t"
+        "fbci.pi f10, 0\n\t"
+        "fbci.pi f15, 0\n\t"
+        "fbci.pi f16, 0\n\t"
+        "fbci.pi f17, 0\n\t"
+        "mv   t0, %[qs]\n\t"
+        "mv   t1, %[b0]\n\t"
+        "mv   t2, %[b1]\n\t"
+        "mv   t3, %[b2]\n\t"
+        "mv   t4, %[b3]\n\t"
+        "mv   t5, %[sc]\n\t"
+        "mv   t6, %[kb]\n\t"
+        "beqz t6, 2f\n\t"
+        "1:\n\t"
+        "lw       a0, 0(t5)\n\t"
+        "fbcx.ps  f14, a0\n\t"           // scale broadcast
+        "fbci.pi  f5, 0\n\t"
+        "fbci.pi  f6, 0\n\t"
+        "fbci.pi  f7, 0\n\t"
+        "fbci.pi  f8, 0\n\t"
+        // chunk 0 (bytes 0-7 of the block)
+        "fgb.ps   f11, f31(t0)\n\t"
+        "fcvt.ps.pw f11, f11\n\t"
+        "flw.ps   f12, 0(t1)\n\t"
+        "fmadd.ps f5, f11, f12, f5\n\t"
+        "flw.ps   f12, 0(t2)\n\t"
+        "fmadd.ps f6, f11, f12, f6\n\t"
+        "flw.ps   f12, 0(t3)\n\t"
+        "fmadd.ps f7, f11, f12, f7\n\t"
+        "flw.ps   f12, 0(t4)\n\t"
+        "fmadd.ps f8, f11, f12, f8\n\t"
+        // chunk 1 (bytes 8-15)
+        "addi     a1, t0, 8\n\t"
+        "fgb.ps   f11, f31(a1)\n\t"
+        "fcvt.ps.pw f11, f11\n\t"
+        "flw.ps   f12, 32(t1)\n\t"
+        "fmadd.ps f5, f11, f12, f5\n\t"
+        "flw.ps   f12, 32(t2)\n\t"
+        "fmadd.ps f6, f11, f12, f6\n\t"
+        "flw.ps   f12, 32(t3)\n\t"
+        "fmadd.ps f7, f11, f12, f7\n\t"
+        "flw.ps   f12, 32(t4)\n\t"
+        "fmadd.ps f8, f11, f12, f8\n\t"
+        // chunk 2 (bytes 16-23)
+        "addi     a1, t0, 16\n\t"
+        "fgb.ps   f11, f31(a1)\n\t"
+        "fcvt.ps.pw f11, f11\n\t"
+        "flw.ps   f12, 64(t1)\n\t"
+        "fmadd.ps f5, f11, f12, f5\n\t"
+        "flw.ps   f12, 64(t2)\n\t"
+        "fmadd.ps f6, f11, f12, f6\n\t"
+        "flw.ps   f12, 64(t3)\n\t"
+        "fmadd.ps f7, f11, f12, f7\n\t"
+        "flw.ps   f12, 64(t4)\n\t"
+        "fmadd.ps f8, f11, f12, f8\n\t"
+        // chunk 3 (bytes 24-31)
+        "addi     a1, t0, 24\n\t"
+        "fgb.ps   f11, f31(a1)\n\t"
+        "fcvt.ps.pw f11, f11\n\t"
+        "flw.ps   f12, 96(t1)\n\t"
+        "fmadd.ps f5, f11, f12, f5\n\t"
+        "flw.ps   f12, 96(t2)\n\t"
+        "fmadd.ps f6, f11, f12, f6\n\t"
+        "flw.ps   f12, 96(t3)\n\t"
+        "fmadd.ps f7, f11, f12, f7\n\t"
+        "flw.ps   f12, 96(t4)\n\t"
+        "fmadd.ps f8, f11, f12, f8\n\t"
+        // fold the block scale into the persistent accumulators
+        "fmadd.ps f10, f5, f14, f10\n\t"
+        "fmadd.ps f15, f6, f14, f15\n\t"
+        "fmadd.ps f16, f7, f14, f16\n\t"
+        "fmadd.ps f17, f8, f14, f17\n\t"
+        "addi t0, t0, 34\n\t"
+        "addi t1, t1, 128\n\t"
+        "addi t2, t2, 128\n\t"
+        "addi t3, t3, 128\n\t"
+        "addi t4, t4, 128\n\t"
+        "addi t5, t5, 4\n\t"
+        "addi t6, t6, -1\n\t"
+        "bnez t6, 1b\n\t"
+        "2:\n\t"
+        // four horizontal reduces (same sequence as the single-column path)
+        "fswizz.ps f1, f10, 0xB1\n\t"
+        "fadd.ps   f2, f10, f1, rne\n\t"
+        "fswizz.ps f3, f2, 0x4E\n\t"
+        "fadd.ps   f4, f2, f3, rne\n\t"
+        "fmvz.x.ps a0, f4, 4\n\t"
+        "fbcx.ps   f5, a0\n\t"
+        "fadd.ps   %[o0], f4, f5, rne\n\t"
+        "fswizz.ps f1, f15, 0xB1\n\t"
+        "fadd.ps   f2, f15, f1, rne\n\t"
+        "fswizz.ps f3, f2, 0x4E\n\t"
+        "fadd.ps   f4, f2, f3, rne\n\t"
+        "fmvz.x.ps a0, f4, 4\n\t"
+        "fbcx.ps   f5, a0\n\t"
+        "fadd.ps   %[o1], f4, f5, rne\n\t"
+        "fswizz.ps f1, f16, 0xB1\n\t"
+        "fadd.ps   f2, f16, f1, rne\n\t"
+        "fswizz.ps f3, f2, 0x4E\n\t"
+        "fadd.ps   f4, f2, f3, rne\n\t"
+        "fmvz.x.ps a0, f4, 4\n\t"
+        "fbcx.ps   f5, a0\n\t"
+        "fadd.ps   %[o2], f4, f5, rne\n\t"
+        "fswizz.ps f1, f17, 0xB1\n\t"
+        "fadd.ps   f2, f17, f1, rne\n\t"
+        "fswizz.ps f3, f2, 0x4E\n\t"
+        "fadd.ps   f4, f2, f3, rne\n\t"
+        "fmvz.x.ps a0, f4, 4\n\t"
+        "fbcx.ps   f5, a0\n\t"
+        "fadd.ps   %[o3], f4, f5, rne\n\t"
+        : [o0] "=f"(r0), [o1] "=f"(r1), [o2] "=f"(r2), [o3] "=f"(r3)
+        : [gather] "m"(*(const int32_t(*)[8])gather_pattern),
+          [qs] "r"(q_row->qs),
+          [b0] "r"(b0), [b1] "r"(b1), [b2] "r"(b2), [b3] "r"(b3),
+          [sc] "r"(scales), [kb] "r"(K_blocks)
+        : "t0", "t1", "t2", "t3", "t4", "t5", "t6", "a0", "a1", "memory",
+          "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8",
+          "f10", "f11", "f12", "f14", "f15", "f16", "f17", "f31"
+    );
+
+    __asm__ volatile("mova.m.x %0" :: "r"(temp_mask));
+    out[0] = r0; out[1] = r1; out[2] = r2; out[3] = r3;
+}
+
 int entry_point(struct ggml_et_binary_params* params, void* env) {
     uint64_t hart_id = get_hart_id();
     const int64_t stride_m = 2048;
@@ -195,8 +347,43 @@ int entry_point(struct ggml_et_binary_params* params, void* env) {
             const char* src1_ptr2 = src1_ptr3 + i2 * nb12;
             char* dst_ptr2       = dst_ptr3 + i2 * nbd2;
 
-            for (int64_t n = 0; n < N; n++) {
-                // src1 is F32, so column pointer moves by nb11
+            int64_t n = 0;
+            for (; n + 4 <= N; n += 4) {
+                // Four activation columns share each weight gather (N=4 blocking)
+                const float* b0 = (const float*)(src1_ptr2 + n * nb11);
+                const float* b1 = (const float*)(src1_ptr2 + (n + 1) * nb11);
+                const float* b2 = (const float*)(src1_ptr2 + (n + 2) * nb11);
+                const float* b3 = (const float*)(src1_ptr2 + (n + 3) * nb11);
+
+                for (int64_t m = hart_id; m < M; m += stride_m) {
+                    // src0 is Q8_0 blocks, row pointer moves by nb01
+                    const block_q8_0* q_row = (const block_q8_0*)(src0_ptr2 + m * nb01);
+                    float sums[4];
+
+                    if (K_blocks <= Q8_SCALAR_MAX_KB) {
+                        dot_q8_0_row4_n4(q_row, b0, b1, b2, b3, K_blocks, sums);
+                    } else {
+                        // Fallback for K > 8192: per-column original dots.
+                        // Not reached by any SmolVLM2 shape.
+                        const float* bcols[4] = {b0, b1, b2, b3};
+                        for (int c = 0; c < 4; c++) {
+                            float sum = 0.0f;
+                            for (int64_t kb = 0; kb < K_blocks; kb++) {
+                                sum += compute_block_dot_product_q8_0(q_row + kb,
+                                                                      bcols[c] + (kb << 5));
+                            }
+                            sums[c] = sum;
+                        }
+                    }
+
+                    for (int c = 0; c < 4; c++) {
+                        float* dst_entry = (float*)(dst_ptr2 + (n + c) * nbd1 + m * sizeof(float));
+                        atomic_store_f32((volatile float*)dst_entry, sums[c]);
+                    }
+                }
+            }
+            for (; n < N; n++) {
+                // Tail columns (N % 4): single-column hoisted path
                 const float* b_col_base = (const float*)(src1_ptr2 + n * nb11);
 
                 for (int64_t m = hart_id; m < M; m += stride_m) {
