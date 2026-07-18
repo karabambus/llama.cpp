@@ -580,6 +580,79 @@ int entry_point(struct ggml_et_binary_params* params, void* env) {
             const char* src1_ptr2 = src1_ptr3 + i2 * nb12;
             char* dst_ptr2       = dst_ptr3 + i2 * nbd2;
 
+            // Cache-line-owned tile path: each 8n x 16m tile is computed into a
+            // 512B stack tile and published as whole 64B dst lines with fsq2
+            // (2 per line) instead of 16 per-element amoswapg.w atomics. One
+            // hart owns each dst line -> single writer per line, seam-safe.
+            // Guards keep every addressed line whole and aligned; anything else
+            // falls to the atomic paths below.
+            const bool tile_ok = (M % 16 == 0) && (N % 8 == 0) &&
+                                 (nbd1 % 64 == 0) && (nbd2 % 64 == 0) && (nbd3 % 64 == 0) &&
+                                 (((uintptr_t)params->dst.data & 63) == 0) &&
+                                 (params->dst.nb[0] == sizeof(float));
+            if (tile_ok) {
+                const int64_t m_blocks = M >> 4;
+                const int64_t n_groups = N >> 3;
+                const int64_t total_tiles = m_blocks * n_groups;
+
+                for (int64_t tile = hart_id; tile < total_tiles; tile += stride_m) {
+                    const int64_t ng = tile / m_blocks;
+                    const int64_t mb = tile - ng * m_blocks;
+                    const int64_t n0 = ng << 3;
+
+                    const float* b0 = (const float*)(src1_ptr2 + n0 * nb11);
+                    const float* b1 = (const float*)(src1_ptr2 + (n0 + 1) * nb11);
+                    const float* b2 = (const float*)(src1_ptr2 + (n0 + 2) * nb11);
+                    const float* b3 = (const float*)(src1_ptr2 + (n0 + 3) * nb11);
+                    const float* b4 = (const float*)(src1_ptr2 + (n0 + 4) * nb11);
+                    const float* b5 = (const float*)(src1_ptr2 + (n0 + 5) * nb11);
+                    const float* b6 = (const float*)(src1_ptr2 + (n0 + 6) * nb11);
+                    const float* b7 = (const float*)(src1_ptr2 + (n0 + 7) * nb11);
+
+                    float acc[8][16] __attribute__((aligned(64)));
+                    for (int mi = 0; mi < 16; mi++) {
+                        const int64_t m = (mb << 4) + mi;
+                        const block_q8_0* q_row = (const block_q8_0*)(src0_ptr2 + m * nb01);
+                        float sums[8];
+
+                        if (K_blocks <= Q8_SCALAR_MAX_KB) {
+                            dot_q8_0_row8_n8(q_row, b0, b1, b2, b3, b4, b5, b6, b7,
+                                             K_blocks, sums);
+                        } else {
+                            // Fallback for K > 8192: per-column original dots.
+                            const float* bcols[8] = {b0, b1, b2, b3, b4, b5, b6, b7};
+                            for (int c = 0; c < 8; c++) {
+                                float sum = 0.0f;
+                                for (int64_t kb = 0; kb < K_blocks; kb++) {
+                                    sum += compute_block_dot_product_q8_0(q_row + kb,
+                                                                          bcols[c] + (kb << 5));
+                                }
+                                sums[c] = sum;
+                            }
+                        }
+
+                        for (int c = 0; c < 8; c++) {
+                            acc[c][mi] = sums[c];
+                        }
+                    }
+
+                    // Publish the 8 rows (16 floats = one 64B line each) with fsq2
+                    for (int c = 0; c < 8; c++) {
+                        char* drow = dst_ptr2 + (n0 + c) * nbd1 + (mb << 6);
+                        __asm__ volatile(
+                            "flw.ps f0, 0(%[a])\n\t"
+                            "flw.ps f1, 32(%[a])\n\t"
+                            "fsq2 f0, 0(%[d])\n\t"
+                            "fsq2 f1, 32(%[d])\n\t"
+                            :
+                            : [a] "r"(acc[c]), [d] "r"(drow)
+                            : "f0", "f1", "memory");
+                    }
+                }
+                FENCE;
+                continue;
+            }
+
             int64_t n = 0;
             for (; n + 8 <= N; n += 8) {
                 // Eight activation columns share each weight gather (N=8 blocking)
