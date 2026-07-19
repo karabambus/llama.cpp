@@ -114,6 +114,26 @@ static inline float et_sqrtf(float x) {
     return et_powf(x, 0.5f);
 }
 
+// Reciprocal square root without fdiv/fsqrt/frsq (all trap on ET-SoC1).
+// Bit-trick seed (Quake fast-inverse-sqrt constant) + Newton-Raphson refinement
+// using only float mul/add: for y ~= 1/sqrt(x), each step is
+//   y <- y * (1.5 - 0.5*x*y*y).
+// Callers pass strictly positive x (variance/mean-of-squares + eps > 0). The
+// bitcast is a plain reinterpret (no fcvt); the seed keeps 1.5 - 0.5*x*y*y in
+// (0,1] so y stays positive across iterations. Three iterations reach f32
+// accuracy (relative error < ~1e-7), replacing the transcendental
+// et_powf(x,-0.5f) (flog + fexp) with a handful of mul/add.
+static inline float et_rsqrt(float x) {
+    union { float f; uint32_t u; } bits = { .f = x };
+    bits.u = 0x5f3759df - (bits.u >> 1);   // initial approximation
+    float y = bits.f;
+    const float xhalf = 0.5f * x;
+    y = y * (1.5f - xhalf * y * y);        // Newton-Raphson iteration 1
+    y = y * (1.5f - xhalf * y * y);        // Newton-Raphson iteration 2
+    y = y * (1.5f - xhalf * y * y);        // Newton-Raphson iteration 3
+    return y;
+}
+
 // Exponential function using ET hardware FEXP.PS instruction
 // Note: FEXP.PS computes 2^x, so we need to convert: exp(x) = 2^(x * log2(e))
 static inline float et_expf(float x) {
@@ -162,8 +182,13 @@ static inline float et_sinf(float x) {
     const float two_pi = 6.28318530717958647693f;
     const float pi_over_2 = 1.57079632679489661923f;
 
+    // 1/(2π): a compile-time constant. et_fdiv is volatile asm, so leaving these
+    // as et_fdiv(1,c) recomputes an frcp estimate on every call; a baked literal
+    // is both cheaper and exactly rounded.
+    const float inv_two_pi = 0.15915494309189535f;
+
     if (x > pi || x < -pi) {
-        float cycles = x * et_fdiv(1.0f, two_pi);
+        float cycles = x * inv_two_pi;
         int n = (int)cycles;
         if (x < 0.0f) n--;  // Floor for negative
         x = x - (float)n * two_pi;
@@ -187,12 +212,14 @@ static inline float et_sinf(float x) {
     const float x9 = x7 * x2;
     const float x11 = x9 * x2;
 
+    // Baked reciprocal factorials (see inv_two_pi note): exact literals instead
+    // of a per-call frcp estimate for each 1/n! constant.
     float result = x
-                 - x3 * et_fdiv(1.0f, 6.0f)           // x^3/3!
-                 + x5 * et_fdiv(1.0f, 120.0f)         // x^5/5!
-                 - x7 * et_fdiv(1.0f, 5040.0f)        // x^7/7!
-                 + x9 * et_fdiv(1.0f, 362880.0f)      // x^9/9!
-                 - x11 * et_fdiv(1.0f, 39916800.0f);  // x^11/11!
+                 - x3 * 0.16666666666666666f    // x^3/3!
+                 + x5 * 0.008333333333333333f   // x^5/5!
+                 - x7 * 0.0001984126984126984f  // x^7/7!
+                 + x9 * 2.7557319223985893e-6f  // x^9/9!
+                 - x11 * 2.505210838544172e-8f; // x^11/11!
 
     return negate ? -result : result;
 }

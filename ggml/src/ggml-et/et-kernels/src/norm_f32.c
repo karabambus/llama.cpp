@@ -59,6 +59,10 @@ int entry_point(struct ggml_et_norm_params * params, void * env) {
         return -1;
     }
 
+    // Row length is loop-invariant; its reciprocal (an frcp under et_fdiv) is
+    // computed once here and reused as a multiply for every row's mean/variance.
+    const float inv_row_size = et_fdiv(1.0f, (float) (int32_t) ne0);
+
     for (int64_t row = thread_id; row < rows; row += num_threads) {
         const int64_t i1 = row % dst->ne[1];
         const int64_t outer = row / dst->ne[1];
@@ -79,8 +83,7 @@ int entry_point(struct ggml_et_norm_params * params, void * env) {
                 : [x] "m"(*(const float (*)[8]) &x[i])
                 : "f10", "f11");
         }
-        const float row_size = (float) (int32_t) ne0;
-        const float mean = et_fdiv(reduce_f32x8(), row_size);
+        const float mean = reduce_f32x8() * inv_row_size;
 
         __asm__ volatile("fbc.ps f10, %[zero]\n" : : [zero] "m"(zero) : "f10");
         for (int32_t i = 0; i < (int32_t) ne0; i += 8) {
@@ -93,8 +96,8 @@ int entry_point(struct ggml_et_norm_params * params, void * env) {
                 : [x] "m"(*(const float (*)[8]) &x[i]), [mean] "m"(mean)
                 : "f10", "f11", "f12");
         }
-        const float variance = et_fdiv(reduce_f32x8(), row_size);
-        const float scale = et_powf(variance + params->eps, -0.5f);
+        const float variance = reduce_f32x8() * inv_row_size;
+        const float scale = et_rsqrt(variance + params->eps);
         if (!(scale > 0.0f)) {
             return -1;
         }

@@ -74,6 +74,10 @@ int entry_point(struct ggml_et_rms_norm_mul_params* params, void* env) {
         return -1; // Shape mismatch
     }
 
+    // Row length is loop-invariant; its reciprocal (an frcp under et_fdiv) is
+    // computed once here and reused as a multiply for every row's mean.
+    const float inv_ne0 = et_fdiv(1.0f, (float)(int32_t)ne0);
+
     // RMS norm processes rows independently
     // Parallelize across rows using simple striding
     for (int64_t i3 = 0; i3 < ne3; i3++) {
@@ -122,8 +126,8 @@ int entry_point(struct ggml_et_rms_norm_mul_params* params, void* env) {
             );
 
             // Step 2: Compute mean of squares and scale factor
-            const float mean = et_fdiv(sum, (float)(int32_t)ne0);
-            const float scale = et_powf(mean + eps, -0.5f);
+            const float mean = sum * inv_ne0;
+            const float scale = et_rsqrt(mean + eps);
 
             // Numerical stability check
             if (!(scale > 0.0f)) {
