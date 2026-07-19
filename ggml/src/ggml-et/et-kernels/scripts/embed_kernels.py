@@ -3,7 +3,6 @@
 Embed ET kernel ELF files as C byte arrays.
 """
 
-import os
 import argparse
 from pathlib import Path
 from typing import Tuple
