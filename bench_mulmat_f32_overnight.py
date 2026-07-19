@@ -147,6 +147,7 @@ def main():
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, bufsize=1
     )
+    assert proc.stdout is not None  # stdout is a pipe (see Popen above)
     for line in proc.stdout:
         if 'MUL_MAT(type_a=f32,type_b=f32' not in line or 'not supported' in line:
             continue
