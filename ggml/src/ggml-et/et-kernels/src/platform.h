@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include "etsoc/isa/hart.h"
 #include "etsoc/common/utils.h"
+#include "etsoc/isa/barriers.h"   // fcc_send() / fcc_consume(), used by et_sem_post/wait below
 
 #define SOC_MINIONS_PER_SHIRE 32
 #define NUM_HARTS_PER_MINION 2
@@ -79,7 +80,10 @@ static inline int get_num_threads(uint64_t shire_mask) {
 //******************************************************************************
 
 #define NOP   __asm__ __volatile__ ("nop\n");
-#define FENCE __asm__ __volatile__ ("fence\n");
+// The "memory" clobber makes FENCE a COMPILER barrier as well as a hardware one. The
+// cross-hart exchange primitives below rely on that: without it the compiler may sink
+// the payload store past the fence/flush that publishes it.
+#define FENCE __asm__ __volatile__ ("fence\n" ::: "memory");
 #define WFI   __asm__ __volatile__ ("wfi\n");
 
 //******************************************************************************
@@ -96,7 +100,7 @@ static inline int get_num_threads(uint64_t shire_mask) {
 #define WAIT_TENSOR_LOAD_L2_1  __asm__ __volatile__ ( "csrwi 0x830, 3\n"  : : );
 #define WAIT_PREFETCH_0        __asm__ __volatile__ ( "csrwi 0x830, 4\n"  : : );
 #define WAIT_PREFETCH_1        __asm__ __volatile__ ( "csrwi 0x830, 5\n"  : : );
-#define WAIT_CACHEOPS          __asm__ __volatile__ ( "csrwi 0x830, 6\n"  : : );
+#define WAIT_CACHEOPS          __asm__ __volatile__ ( "csrwi 0x830, 6\n"  ::: "memory");
 #define WAIT_TENSOR_FMA        __asm__ __volatile__ ( "csrwi 0x830, 7\n"  : : );
 #define WAIT_TENSOR_STORE      __asm__ __volatile__ ( "csrwi 0x830, 8\n"  : : );
 #define WAIT_TENSOR_REDUCE     __asm__ __volatile__ ( "csrwi 0x830, 9\n"  : : );
@@ -202,6 +206,93 @@ static inline void atomic_store_f16(volatile uint16_t* addr, uint16_t value) {
         : "r"(addr), "r"(value)
         : "memory"
     );
+}
+
+//******************************************************************************
+// Sibling-hart exchange: L2 scratchpad slot + FCC semaphore
+//
+// A value handed from one sibling to the other is published through a known-
+// shared location (the shire's L2 scratchpad): the producer stores, fences, and
+// flushes it to L2, then a semaphore handshake orders the consumer's read after
+// that flush. The consumer needs no explicit invalidate — an L2Scp-aperture load
+// is not served from a stale sibling-L1 line, so it reads the flushed L2 value
+// directly (the combine in mul_mat_Q8_0.c relies on this).
+//******************************************************************************
+
+// L2 scratchpad, shire-local shorthand form: the 0x7F shire selector resolves to
+// "this shire", so the access never leaves the shire. offset is a byte offset
+// within this shire's L2Scp (23-bit field).
+#define L2SCP_BASE        0x0080000000ULL
+#define L2SCP_SHIRE_LOCAL 0x7FULL
+
+static inline void * __attribute__((always_inline)) et_shire_l2scp_local(uint64_t offset) {
+    return (void *) (L2SCP_BASE | (L2SCP_SHIRE_LOCAL << 23) | (offset & 0x7FFFFF));
+}
+
+// Flush nlines cache lines, stride bytes apart, from addr out of L1 to L2.
+// CSR 0x8BF = FlushVA; the line count is a 4-bit field, so nlines must be 1..16.
+// Caller must FENCE before (so the payload store is in the cache) and
+// WAIT_CACHEOPS after (so the flush has retired) before signalling a consumer.
+static inline void __attribute__((always_inline))
+flush_to_l2(const void * addr, uint64_t nlines, uint64_t stride) {
+    uint64_t csr_val = (0x1ULL << 58) | ((uint64_t) addr & 0xFFFFFFFFFFC0ULL) | ((nlines - 1) & 0xF);
+    uint64_t x31_val = stride & 0xFFFFFFFFFFC0ULL;
+
+    __asm__ __volatile__(
+        "mv x31, %[x31]\n"
+        "csrw 0x8BF, %[val]\n"
+        :
+        : [x31] "r"(x31_val), [val] "r"(csr_val)
+        : "x31", "memory");
+}
+
+// Evict nlines cache lines, stride bytes apart, from addr out of L1. Uses EvictVA
+// (CSR 0x89F) with dest = L2, so the line is guaranteed absent from L1 afterwards
+// and the next load must go to L2/SCP. Same FENCE-before / WAIT_CACHEOPS-after
+// contract and the same 4-bit (max 16) line count as flush_to_l2.
+static inline void __attribute__((always_inline))
+evict_to_l2(const void * addr, uint64_t nlines, uint64_t stride) {
+    uint64_t csr_val = (0x1ULL << 58) | ((uint64_t) addr & 0xFFFFFFFFFFC0ULL) | ((nlines - 1) & 0xF);
+    uint64_t x31_val = stride & 0xFFFFFFFFFFC0ULL;
+
+    __asm__ __volatile__(
+        "mv x31, %[x31]\n"
+        "csrw 0x89F, %[val]\n"
+        :
+        : [x31] "r"(x31_val), [val] "r"(csr_val)
+        : "x31", "memory");
+}
+
+typedef enum {
+    ET_BARRIER_MINION,  // the two harts within one minion (FCC channel 0)
+} et_barrier_scope_t;
+
+// One-way semaphore between the two harts of a minion, backed by the hardware FCC
+// (flow-control credit) counters on channel FCC_0. The two directions are
+// independent: et_sem_post() credits the SIBLING hart and returns immediately,
+// et_sem_wait() blocks on this hart's own counter and consumes one credit.
+// Credits accumulate, so a post that lands before the matching wait is not lost.
+//
+// Each post must be matched by exactly one wait on the receiving hart, or the
+// surplus credit leaks into the next kernel launch.
+static inline void __attribute__((always_inline)) et_sem_post(et_barrier_scope_t scope) {
+    (void) scope;
+    uint64_t hart_id      = get_hart_id();
+    uint32_t local_minion = (hart_id >> 1) & 0x1F;
+    uint32_t mask         = 1u << local_minion;
+    uint64_t shire_id     = get_shire_id();
+
+    // Credit the sibling: an odd hart is thread 1, so it posts to thread 0.
+    if (hart_id & 1) {
+        fcc_send(shire_id, THREAD_0, FCC_0, mask);
+    } else {
+        fcc_send(shire_id, THREAD_1, FCC_0, mask);
+    }
+}
+
+static inline void __attribute__((always_inline)) et_sem_wait(et_barrier_scope_t scope) {
+    (void) scope;
+    fcc_consume(FCC_0);
 }
 
 #endif // PLATFORM_H

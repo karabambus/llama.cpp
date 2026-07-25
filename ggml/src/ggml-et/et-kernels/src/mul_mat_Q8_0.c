@@ -773,6 +773,124 @@ void dot_q8_0_m2n4(const block_q8_0* q_row0, const block_q8_0* q_row1,
     __asm__ volatile("mova.m.x %0" :: "r"(temp_mask));
 }
 
+// Q8_0 * F32 scalar dot for the N=1 decode GEMV, with the per-block horizontal reduce
+// HOISTED out of the K-block loop AND two latency hides layered on. Decode is memory-
+// bandwidth AND fetch-latency bound (the weight row is streamed once, never L2-resident),
+// so the wins here are: (1) one persistent 8-wide packed accumulator across all K-blocks
+// with a single final reduce, instead of the baseline's ~7-instruction reduce + mask
+// save/restore per 32-element block; (2) a software-pipelined weight gather (two
+// alternating weight registers f11/f15, each block-chunk's fgb.ps issued one chunk ahead
+// of its fcvt+fmadd so the load-use latency overlaps the previous chunk's MAC — the
+// S7-SAFE fresh-register form, never a WAR reload into a live register); (3) an L2
+// prefetch (prefetch_va, CSR 0x81f) that stages the weight line ~PF_DIST bytes ahead each
+// iteration, clamped to the row's last block so it never addresses past the tensor.
+//
+// The per-block Q8_0 scale is read INLINE from the block header (`block_q8_0.d` sits two
+// bytes before `.qs`) and converted by the hardware `fcvt.ps.f16`, then folded as one
+// vector fmadd into the persistent accumulator. So the single final reduce yields the same
+// Sigma_blocks scale_b * Sigma_lane(chunkacc_b); the per-chunk accumulation order (0,1,2,3)
+// is preserved. Result differs from the naive per-block dot only in f32 rounding order
+// (per-lane-across-blocks vs reduce-then-add), which keeps max_abs within the op tolerance.
+// Reading the scale inline means there is no per-row scale buffer and therefore no bound on
+// K_blocks.
+#define Q8_PF_DIST_BYTES 384    // prefetch ~11 Q8_0 blocks ahead (34 B/block); board-tuned
+
+static inline __attribute__((always_inline))
+float dot_q8_0_row_hoisted_pipe(const block_q8_0* q_row, const float* b_col, int64_t K_blocks) {
+    // Last in-bounds block address: the prefetch is clamped here so it never reads past the row.
+    const char* pf_end = (const char*)q_row + (K_blocks - 1) * (int64_t)sizeof(block_q8_0);
+
+    static const int32_t gather_pattern[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+
+    unsigned long temp_mask;
+    __asm__ volatile("mova.x.m %0" : "=r"(temp_mask));   // save mask (hoisted, once)
+    __asm__ volatile("mov.m.x m0, x0, 0xFF");            // enable all 8 lanes (hoisted)
+
+    float result;
+    __asm__ __volatile__(
+        "flw.ps  f31, %[gather]\n\t"        // gather byte offsets {0..7} (hoisted)
+        "fbci.pi f10, 0\n\t"                // persistent 8-wide accumulator = 0 (hoisted)
+        "li      a4, 0x400000000000000\n\t" // prefetch dest = L2 (bits 59:58 = 01)
+        "li      x31, 64\n\t"               // prefetch stride = 64 B (matches prefetch_weight_row)
+        "mv   t0, %[qs]\n\t"                // t0 = &block[0].qs[0]  (stride 34B/block)
+        "mv   t1, %[b]\n\t"                 // t1 = b column base    (stride 128B/block)
+        "mv   t3, %[kb]\n\t"                // t3 = block counter
+        "beqz t3, 2f\n\t"
+        "1:\n\t"
+        "addi a5, t0, %[pfd]\n\t"           // candidate prefetch addr ~PF_DIST ahead
+        "bgeu %[pfend], a5, 3f\n\t"         // clamp to the row's last block (no OOB past the tensor)
+        "mv   a5, %[pfend]\n\t"
+        "3:\n\t"
+        "andi a5, a5, -64\n\t"              // 64B-aligned (NumLines field bits3:0 = 0 => 1 line)
+        "or   a5, a5, a4\n\t"               // | L2 dest
+        "csrw 0x81f, a5\n\t"                // prefetch_va (non-blocking hint, bounded to row)
+        "lhu      t4, -2(t0)\n\t"           // this block's f16 scale (block_q8_0.d precedes .qs)
+        "fbcx.ps  f14, t4\n\t"             // broadcast the raw f16 bits to all 8 lanes
+        "fcvt.ps.f16 f14, f14\n\t"         // hardware f16 -> f32
+        "fbci.pi  f13, 0\n\t"             // per-block temp accumulator = 0
+        "fgb.ps   f11, f31(t0)\n\t"       // preload chunk0 weights
+        "addi     t5, t0, 8\n\t"
+        "fgb.ps   f15, f31(t5)\n\t"       // preload chunk1 weights (one ahead)
+        "fcvt.ps.pw f11, f11\n\t"
+        "flw.ps   f12, 0(t1)\n\t"
+        "fmadd.ps f13, f11, f12, f13\n\t"  // chunk0 MAC (chunk1 gather already in flight)
+        "addi     t5, t0, 16\n\t"
+        "fgb.ps   f11, f31(t5)\n\t"       // load chunk2 into now-free f11
+        "fcvt.ps.pw f15, f15\n\t"
+        "flw.ps   f12, 32(t1)\n\t"
+        "fmadd.ps f13, f15, f12, f13\n\t"  // chunk1 MAC
+        "addi     t5, t0, 24\n\t"
+        "fgb.ps   f15, f31(t5)\n\t"       // load chunk3 into now-free f15
+        "fcvt.ps.pw f11, f11\n\t"
+        "flw.ps   f12, 64(t1)\n\t"
+        "fmadd.ps f13, f11, f12, f13\n\t"  // chunk2 MAC
+        "fcvt.ps.pw f15, f15\n\t"
+        "flw.ps   f12, 96(t1)\n\t"
+        "fmadd.ps f13, f15, f12, f13\n\t"  // chunk3 MAC
+        "fmadd.ps f10, f13, f14, f10\n\t"  // persistent += scale * per-block temp
+        "addi t0, t0, 34\n\t"              // next block (sizeof(block_q8_0)=34)
+        "addi t1, t1, 128\n\t"             // next 32 floats
+        "addi t3, t3, -1\n\t"
+        "bnez t3, 1b\n\t"
+        "2:\n\t"
+        // ONE horizontal reduce of the persistent accumulator -> scalar (hoisted).
+        "fswizz.ps f1, f10, 0xB1\n\t"      // e0<->e1, e2<->e3
+        "fadd.ps   f2, f10, f1, rne\n\t"
+        "fswizz.ps f3, f2, 0x4E\n\t"       // e0,e1 <-> e2,e3
+        "fadd.ps   f4, f2, f3, rne\n\t"
+        "fmvz.x.ps t0, f4, 4\n\t"          // sum the two 128b halves
+        "fbcx.ps   f5, t0\n\t"
+        "fadd.ps   %[out], f4, f5, rne\n\t"
+        : [out] "=f"(result)
+        : [gather] "m"(*(const int32_t(*)[8])gather_pattern),
+          [qs] "r"(q_row->qs), [b] "r"(b_col), [kb] "r"(K_blocks),
+          [pfd] "i"(Q8_PF_DIST_BYTES), [pfend] "r"(pf_end)
+        : "t0", "t1", "t3", "t4", "t5", "x31", "a4", "a5", "memory",
+          "f1", "f2", "f3", "f4", "f5", "f10", "f11", "f12", "f13", "f14", "f15", "f31"
+    );
+
+    __asm__ volatile("mova.m.x %0" :: "r"(temp_mask));   // restore mask (hoisted, once)
+    return result;
+}
+
+// Work partitioning.
+//
+// Default: one output row per hart, striped over all 2048 harts (STRIDE_M).
+//
+// K-split: the two harts of a minion take the SAME row and split its K range,
+// so the stripe is over the 1024 minions (STRIDE_M_KSPLIT) and each hart walks
+// half the row. This only pays when there are too few output rows to keep 2048
+// harts busy — then the per-row dependent-load chain, not row throughput, is
+// what bounds the GEMV, and halving that chain is a direct win. With many rows
+// per hart the plain stripe already has all the independent work it needs and
+// K-split would only add exchange traffic.
+#define STRIDE_M                   2048  // 32 shires x 32 minions x 2 harts
+#define STRIDE_M_KSPLIT            1024  // 32 shires x 32 minions; harts pair up on a row
+#define KSPLIT_MIN_K_BLOCKS        256   // K >= 8192 elements
+#define KSPLIT_SMALL_ROWS_K_BLOCKS 64    // K >= 2048 elements, for the very-small-M case
+#define KSPLIT_MAX_ROWS            8     // max rows per minion for K-split
+#define TILE_KB                    256   // K blocks whose B slice still fits the working set
+
 int entry_point(struct ggml_et_binary_params* params, void* env) {
     uint64_t hart_id = get_hart_id();
     const int64_t stride_m = 2048;
@@ -805,6 +923,37 @@ int entry_point(struct ggml_et_binary_params* params, void* env) {
     // Broadcasting ratios
     const int64_t r2 = ne12 / ne02;
     const int64_t r3 = ne13 / ne03;
+
+    // K-split decision. Every input here is uniform across the launch, so all harts take
+    // the same branch — required, since the two harts of a minion rendezvous inside the
+    // K-split path and one of them taking the plain path would hang the other.
+    const int64_t minion_id       = hart_id >> 1;          // 0..1023, chip-wide
+    const int64_t local_minion    = (hart_id >> 1) & 0x1F; // 0..31 within the shire
+    const int     is_hart1        = hart_id & 1;
+    const int64_t rows_per_minion = (M + STRIDE_M_KSPLIT - 1) / STRIDE_M_KSPLIT;
+    const int64_t k_half          = K_blocks / 2;
+    // Few enough rows that half the machine would otherwise idle: split even at moderate K.
+    const int use_ksplit_small_rows = (rows_per_minion <= 2) && (K_blocks >= KSPLIT_SMALL_ROWS_K_BLOCKS);
+    // Long rows: split up to KSPLIT_MAX_ROWS rows per minion, but past 4 rows only when each
+    // hart's half still fits one tile — beyond that the two harts' working sets thrash L1
+    // against each other.
+    //
+    // All of it is restricted to N == 1: the exchange costs a flush + cacheop + two FCC
+    // round-trips per row PER COLUMN, so at N columns it is paid N times, while the
+    // row-striped path amortises one weight row over all N columns. N > 1 keeps the
+    // existing register-blocked paths untouched.
+    const int use_ksplit = (N == 1) &&
+                           (((K_blocks >= KSPLIT_MIN_K_BLOCKS) && (rows_per_minion <= KSPLIT_MAX_ROWS) &&
+                             (rows_per_minion <= 4 || k_half <= TILE_KB)) ||
+                            use_ksplit_small_rows);
+
+    // K range this hart owns when splitting.
+    const int64_t k_start = is_hart1 ? k_half : 0;
+    const int64_t k_len   = is_hart1 ? (K_blocks - k_half) : k_half;
+
+    // One 64B-aligned exchange slot per minion, so the 32 minions of a shire never share a
+    // cache line. The shire-local form keeps the traffic in-shire.
+    volatile float* l2scp_slot = (volatile float*)et_shire_l2scp_local(local_minion * 64);
 
     for (int64_t i3 = 0; i3 < ne13; i3++) {
         const int64_t i03 = i3 / r3;
@@ -988,32 +1137,58 @@ int entry_point(struct ggml_et_binary_params* params, void* env) {
                 }
             }
             for (; n < N; n++) {
-                // Tail columns (N % 4): single-column hoisted path
+                // Tail columns (N % 4), and the whole of the N=1 decode GEMV.
                 const float* b_col_base = (const float*)(src1_ptr2 + n * nb11);
 
-                for (int64_t m = hart_id; m < M; m += stride_m) {
-                    // src0 is Q8_0 blocks, row pointer moves by nb01
-                    const block_q8_0* q_row = (const block_q8_0*)(src0_ptr2 + m * nb01);
-                    float sum;
+                if (use_ksplit) {
+                    for (int64_t m = minion_id; m < M; m += STRIDE_M_KSPLIT) {
+                        // src0 is Q8_0 blocks, row pointer moves by nb01
+                        const block_q8_0* q_row = (const block_q8_0*)(src0_ptr2 + m * nb01);
 
-                    if (K_blocks <= Q8_SCALAR_MAX_KB) {
-                        // Hoisted-reduce path: one horizontal reduce for the whole dot
-                        // product instead of one per 32-element block.
-                        sum = dot_q8_0_row_hoisted(q_row, b_col_base, K_blocks);
-                    } else {
-                        // Fallback for K > 4096 (scale buffer would overflow): original
-                        // per-block reduce. Not reached by any SmolVLM2 shape.
-                        sum = 0.0f;
-                        for (int64_t kb = 0; kb < K_blocks; kb++) {
-                            // q_row is a pointer to blocks, so + kb moves by sizeof(block_q8_0)
-                            // b_col is float*, so we move 32 elements (kb << 5)
-                            sum += compute_block_dot_product_q8_0(q_row + kb, b_col_base + (kb << 5));
+                        float partial = dot_q8_0_row_hoisted_pipe(q_row + k_start,
+                                                                  b_col_base + k_start * 32, k_len);
+
+                        // Two-phase exchange. hart1 publishes its partial through the
+                        // shire-local L2 slot and blocks until hart0 consumes it; hart0
+                        // reads the slot and releases hart1. The only ordering the exchange
+                        // needs:
+                        //   - hart1 store->flush: FENCE before flush_to_l2 (its contract),
+                        //     then WAIT_CACHEOPS so the flush retires before the post, so
+                        //     hart0's load resolves to the just-flushed L2 value.
+                        //   - the FCC post/wait pair serialises the two harts, so hart1
+                        //     cannot overwrite the slot until hart0 has read and posted.
+                        // No consumer-side evict is needed: the L2Scp-aperture load is not
+                        // served from a stale sibling L1 line, so hart0 reads L2 directly.
+                        if (is_hart1) {
+                            *l2scp_slot = partial;
+                            FENCE;
+                            flush_to_l2((const void*)l2scp_slot, 1, 64);
+                            WAIT_CACHEOPS;
+                            et_sem_post(ET_BARRIER_MINION);
+                            et_sem_wait(ET_BARRIER_MINION);
+                        } else {
+                            et_sem_wait(ET_BARRIER_MINION);
+                            float other = *l2scp_slot;
+                            et_sem_post(ET_BARRIER_MINION);
+
+                            // Store result in dst[m, n, i2, i3]
+                            float* dst_entry = (float*)(dst_ptr2 + n * nbd1 + m * sizeof(float));
+                            atomic_store_f32((volatile float*)dst_entry, partial + other);
                         }
                     }
+                } else {
+                    for (int64_t m = hart_id; m < M; m += stride_m) {
+                        // src0 is Q8_0 blocks, row pointer moves by nb01
+                        const block_q8_0* q_row = (const block_q8_0*)(src0_ptr2 + m * nb01);
 
-                    // Store result in dst[m, n, i2, i3]
-                    float* dst_entry = (float*)(dst_ptr2 + n * nbd1 + m * sizeof(float));
-                    atomic_store_f32((volatile float*)dst_entry, sum);
+                        // Hoisted reduce + pipelined gather + inline block scale; no bound
+                        // on K_blocks, so no per-block-reduce fallback is needed.
+                        float sum = dot_q8_0_row_hoisted_pipe(q_row, b_col_base, K_blocks);
+
+                        // Store result in dst[m, n, i2, i3]
+                        float* dst_entry = (float*)(dst_ptr2 + n * nbd1 + m * sizeof(float));
+                        atomic_store_f32((volatile float*)dst_entry, sum);
+                    }
                 }
             }
         }
