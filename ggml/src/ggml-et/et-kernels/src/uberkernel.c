@@ -115,6 +115,12 @@ static inline void __attribute__((always_inline)) uber_barrier_global(uint64_t s
         // One hart per shire reaches here.
         if (uber_global_add_w(uber_barrier_count, 1) == num_active_shires - 1) {
             uber_global_swap_w(uber_barrier_count, 0);
+            // The reset must be visible at the fabric before any hart it is
+            // about to release can reach the NEXT barrier's amoaddg.w. Without
+            // this the counter can still hold the old value when the next round
+            // starts, so no hart ever observes prev == num_active_shires - 1 and
+            // the release never fires: permanent deadlock.
+            FENCE;
             // Credit ONLY the shires this launch owns. A credit sent to a shire outside the
             // mask is not discarded: it persists in that shire's FCC_1 counter, and the next
             // kernel scheduled there consumes it as its own arrival and proceeds early. On a
@@ -136,13 +142,35 @@ static inline void __attribute__((always_inline)) uber_barrier_global(uint64_t s
 }
 
 //******************************************************************************
-// Input eviction
+// Publishing an op's output
 //
-// L1 and L2 are both incoherent on ET-SoC-1 (L2 is per-shire). Between two
-// standalone launches the runtime handles that; inside the uberkernel a shire
-// can still be holding a stale copy of a buffer another shire has just
-// rewritten. Ops whose inputs are produced by an immediately preceding op in
-// the same segment must therefore evict those inputs before reading them.
+// L1 and L2 are both incoherent on ET-SoC-1 (L2 is per-shire), and the kernels
+// write dst with plain fsw.ps, which does not propagate past the writing
+// shire's caches. What makes a standalone launch's output readable chip-wide is
+// therefore not the stores but the runtime's post-kernel cleanup, which evicts
+// L1+L2 everywhere. Fusing ops into one launch deletes that step, so each op
+// whose result a later op in the same segment reads must publish it here.
+//
+// The publish is a single eviction sweep of the dst range executed by EVERY
+// hart, which is both halves of the protocol at once: on the shire that owns a
+// dirty line the eviction writes it back to L3, and on every other shire it
+// drops whatever stale copy that shire was holding. After the sweep no cache
+// anywhere holds the range and L3 holds the merged result, so the next reader
+// necessarily misses and fetches it.
+//
+// Ordering:
+//   FENCE            - this hart's stores are in its cache before it evicts.
+//   evict + WAIT     - this hart's writebacks/invalidations have completed.
+//   barrier          - every OTHER hart's have too. Supplied by the barrier at
+//                      the top of the next loop iteration, which every hart
+//                      reaches before any of them starts the consuming op.
+// Nothing between the sweep and that barrier touches the published range, so no
+// hart can re-cache the stale copy it just dropped.
+//
+// (Two harts writing different bytes of the SAME line would still lose one of
+// the writebacks, but that hazard is not introduced here: the standalone path
+// evicts the same lines from the same shires, so any op that survives today
+// partitions dst on line boundaries already.)
 //******************************************************************************
 
 // Evict nlines lines starting at addr past L2 (dest=10 in EvictVA bits 59:58),
@@ -161,16 +189,19 @@ static inline void __attribute__((always_inline)) uber_evict_past_l2(const void 
         : "x31", "memory");
 }
 
-static void uber_evict_region(const void * addr, uint64_t bytes) {
+// Issues the evictions for one range. No WAIT_CACHEOPS: the caller waits once
+// after queueing every range of the instruction.
+static void uber_evict_region(uint64_t addr, uint64_t bytes) {
     if (!addr || bytes == 0) {
         return;
     }
 
     const uint64_t CL     = 64;
-    uint64_t       base   = (uint64_t) addr & ~(CL - 1);
-    uint64_t       end    = ((uint64_t) addr + bytes + CL - 1) & ~(CL - 1);
+    uint64_t       base   = addr & ~(CL - 1);
+    uint64_t       end    = (addr + bytes + CL - 1) & ~(CL - 1);
     uint64_t       nlines = (end - base) / CL;
 
+    // nlines lands in a 4-bit field, so at most 16 lines per instruction.
     for (uint64_t off = 0; off < nlines; off += 16) {
         uint64_t batch = nlines - off;
         if (batch > 16) {
@@ -178,18 +209,6 @@ static void uber_evict_region(const void * addr, uint64_t bytes) {
         }
         uber_evict_past_l2((const void *) (base + off * CL), batch, CL);
     }
-    WAIT_CACHEOPS;
-}
-
-// Prefix of the parameter blocks we need to read addresses out of. Only the
-// leading tensors are named; the dispatcher never touches whatever follows.
-struct uber_two_src_prefix {
-    struct ggml_tensor src0;
-    struct ggml_tensor src1;
-};
-
-static inline uint64_t tensor_bytes(const struct ggml_tensor * t) {
-    return (uint64_t) t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3] * t->nb[0];
 }
 
 int entry_point(struct ggml_et_uberkernel_params * params, void * env) {
@@ -206,9 +225,9 @@ int entry_point(struct ggml_et_uberkernel_params * params, void * env) {
         return -1;
     }
 
-    // Derived from the launch's own mask rather than assuming a full chip, so
-    // the barrier still completes when the host launches on a subset of shires
-    // (and under sys-emu, which models fewer).
+    // First non-zero kernel return, reported after the whole stream has been
+    // walked. See the latch at the bottom of the loop for why we cannot bail early.
+    int first_rc = 0;
 
     for (uint32_t i = 0; i < params->num_insts; ++i) {
         struct ggml_et_uberkernel_inst * inst =
@@ -238,12 +257,6 @@ int entry_point(struct ggml_et_uberkernel_params * params, void * env) {
                 }
             case GGML_ET_UBERKERNEL_KERNEL_RMS_NORM_MUL_F32:
                 {
-                    // The normed hidden state and the weight row are read by
-                    // every shire right after another op wrote them; without
-                    // this a shire can read its own stale L2 copy.
-                    struct uber_two_src_prefix * p = (struct uber_two_src_prefix *) inst_params;
-                    uber_evict_region(p->src0.data, tensor_bytes(&p->src0));
-                    uber_evict_region(p->src1.data, tensor_bytes(&p->src1));
                     rc = rms_norm_mul_f32_entry((struct ggml_et_rms_norm_mul_params *) inst_params, env);
                     break;
                 }
@@ -279,13 +292,40 @@ int entry_point(struct ggml_et_uberkernel_params * params, void * env) {
                 }
 
             default:
-                return -1;
+                // Unknown id is uniform across harts (it is read from the same
+                // instruction word), so every hart leaves the loop together.
+                first_rc = -1;
+                i        = params->num_insts;
+                continue;
         }
 
-        if (rc != 0) {
-            return rc;
+        // Publish the outputs a later instruction in this segment reads back.
+        // Not conditional on rc: publish_mask comes from the instruction word,
+        // so every hart makes the same decision and stays on the same barrier
+        // sequence even when one of them failed.
+        if (inst->publish_mask) {
+            FENCE;
+            for (uint32_t d = 0; d < inst->num_dst && d < GGML_ET_UBERKERNEL_MAX_DST; ++d) {
+                if ((inst->publish_mask >> d) & 1u) {
+                    uber_evict_region(inst->dst[d].addr, inst->dst[d].bytes);
+                }
+            }
+            WAIT_CACHEOPS;
+        }
+
+        // NOT `return rc`. Some kernels fail on a per-hart, data-dependent
+        // condition (set_rows_f32 returns -1 only for the hart that owns an
+        // out-of-range row). If that hart returned here while its peers walked
+        // on, the peers would block forever in the next barrier's
+        // fcc_consume(FCC_1) and the launch would never complete — a chip-wide
+        // deadlock that wedges the card for whoever runs next, not just us.
+        // Latching instead keeps every hart on the identical barrier sequence;
+        // the remaining ops compute garbage, but the graph is already failed
+        // and the host discards it.
+        if (rc != 0 && first_rc == 0) {
+            first_rc = rc;
         }
     }
 
-    return 0;
+    return first_rc;
 }

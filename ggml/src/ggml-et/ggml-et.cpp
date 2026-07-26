@@ -1294,7 +1294,10 @@ ggml_backend_reg_t ggml_backend_et_reg(void) {
 		// Opt-OUT, not opt-in: the benchmark harness cannot set env vars,
 		// so fusion has to be the default and GGML_ET_UBERKERNEL=0 the escape.
 		const char * env = getenv("GGML_ET_UBERKERNEL");
-		dev_ctx->uberkernel_enabled = !(env && strcmp(env, "0") == 0);
+		// Both "0" and an empty value disable it: this is the only lever for
+		// bisecting a bad board run, so the obvious ways to reach for it all
+		// have to work.
+		dev_ctx->uberkernel_enabled = !(env && (env[0] == '\0' || strcmp(env, "0") == 0));
 	    }
 	    // Add buffer type for device to device context.
 	    ggml_backend_et_buffer_type_context * bufty_ctx = new ggml_backend_et_buffer_type_context;

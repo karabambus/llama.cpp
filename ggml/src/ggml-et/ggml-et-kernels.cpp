@@ -1,6 +1,9 @@
 #include "ggml-et-kernels.h"
 #include "ggml-impl.h"
 #include "ggml-et-kernels-embed.hpp"
+// For the per-kernel parameter layouts the uberkernel instruction builder reads
+// the dst address ranges out of.
+#include "ggml-et-ops.h"
 #include "ggml-et-uberkernel-kernel-map.h"
 #include <fstream>
 #include <cstdlib>
@@ -210,6 +213,137 @@ static bool ggml_et_launch_kernel_internal(ggml_backend_et_device_context* dev_c
 
 static constexpr size_t GGML_ET_UBERKERNEL_PARAM_ALIGN = 64;
 
+//------------------------------------------------------------------------------
+// Cross-shire publication of intermediate results
+//
+// Between two standalone launches the runtime's post-kernel cleanup evicts L1
+// and L2 chip-wide, and that eviction — not the stores themselves — is what
+// makes a kernel's output readable by another shire: the kernels write dst with
+// plain fsw.ps, which on ET-SoC-1 does not propagate past the writing shire's
+// incoherent caches. Fusing a run of ops into one launch removes every one of
+// those evictions, so the dispatcher has to publish intermediates itself.
+//
+// It cannot find them on its own (the params blob is opaque to it by design),
+// and the one file that knows each kernel's dst layout — the kernel source — is
+// frozen. So the host, which built the params, records the dst address ranges in
+// the instruction and marks the ones a later instruction in the same segment
+// reads back. Only those get published; a dst nobody re-reads is left to the
+// launch-ending cleanup.
+//------------------------------------------------------------------------------
+
+struct ggml_et_uberkernel_addr_range {
+    uint64_t addr;
+    uint64_t bytes;
+};
+
+static void ggml_et_uberkernel_add_range(std::vector<ggml_et_uberkernel_addr_range>& out, const ggml_tensor& t) {
+    // Optional operands (softmax mask/sinks, glu src1) are passed as a zeroed
+    // tensor rather than omitted; ggml_nbytes on those is 0.
+    if (t.data == nullptr) {
+        return;
+    }
+    const size_t bytes = ggml_nbytes(&t);
+    if (bytes == 0) {
+        return;
+    }
+    out.push_back({ reinterpret_cast<uint64_t>(t.data), bytes });
+}
+
+// Splits one op's params blob into the ranges it reads and the ranges it writes.
+// Returns false for a kernel whose layout is not known here, which the caller
+// must treat as unfusable — guessing would mean silently skipping a publish.
+static bool ggml_et_uberkernel_op_ranges(uint16_t kernel_id, const void* params,
+                                         std::vector<ggml_et_uberkernel_addr_range>& srcs,
+                                         std::vector<ggml_et_uberkernel_addr_range>& dsts) {
+    srcs.clear();
+    dsts.clear();
+
+    switch (kernel_id) {
+        case GGML_ET_UBERKERNEL_KERNEL_EL_MAP_F32:
+        case GGML_ET_UBERKERNEL_KERNEL_MUL_MAT_F16:
+        case GGML_ET_UBERKERNEL_KERNEL_MUL_MAT_Q8_0:
+            {
+                // ggml_et_elmap_params and ggml_et_binary_params are both
+                // {src0, src1, dst} with identical layout.
+                const auto* p = static_cast<const ggml_et_binary_params*>(params);
+                ggml_et_uberkernel_add_range(srcs, p->src0);
+                ggml_et_uberkernel_add_range(srcs, p->src1);
+                ggml_et_uberkernel_add_range(dsts, p->dst);
+                return true;
+            }
+        case GGML_ET_UBERKERNEL_KERNEL_GLU_F32:
+            {
+                const auto* p = static_cast<const ggml_et_glu_params*>(params);
+                ggml_et_uberkernel_add_range(srcs, p->src0);
+                ggml_et_uberkernel_add_range(srcs, p->src1);
+                ggml_et_uberkernel_add_range(dsts, p->dst);
+                return true;
+            }
+        case GGML_ET_UBERKERNEL_KERNEL_ROPE_F32:
+            {
+                const auto* p = static_cast<const ggml_et_rope_params*>(params);
+                ggml_et_uberkernel_add_range(srcs, p->src0);
+                ggml_et_uberkernel_add_range(srcs, p->src1);
+                ggml_et_uberkernel_add_range(srcs, p->src2);
+                ggml_et_uberkernel_add_range(dsts, p->dst);
+                return true;
+            }
+        case GGML_ET_UBERKERNEL_KERNEL_RMS_NORM_MUL_F32:
+            {
+                const auto* p = static_cast<const ggml_et_rms_norm_mul_params*>(params);
+                ggml_et_uberkernel_add_range(srcs, p->src0);
+                ggml_et_uberkernel_add_range(srcs, p->src1);
+                ggml_et_uberkernel_add_range(dsts, p->dst);
+                return true;
+            }
+        case GGML_ET_UBERKERNEL_KERNEL_SOFTMAX_F32:
+            {
+                const auto* p = static_cast<const ggml_et_softmax_params*>(params);
+                ggml_et_uberkernel_add_range(srcs, p->src0);
+                ggml_et_uberkernel_add_range(srcs, p->src1);
+                ggml_et_uberkernel_add_range(srcs, p->src2);
+                ggml_et_uberkernel_add_range(dsts, p->dst);
+                return true;
+            }
+        case GGML_ET_UBERKERNEL_KERNEL_SET_ROWS_F32:
+            {
+                const auto* p = static_cast<const ggml_et_set_rows_params*>(params);
+                ggml_et_uberkernel_add_range(srcs, p->src0);
+                ggml_et_uberkernel_add_range(srcs, p->src1);
+                ggml_et_uberkernel_add_range(dsts, p->dst);
+                return true;
+            }
+        case GGML_ET_UBERKERNEL_KERNEL_CONT_F16:
+            {
+                const auto* p = static_cast<const ggml_et_cont_params*>(params);
+                ggml_et_uberkernel_add_range(srcs, p->src0);
+                ggml_et_uberkernel_add_range(dsts, p->dst);
+                return true;
+            }
+        case GGML_ET_UBERKERNEL_KERNEL_MUL_MAT_Q8_0_GROUP:
+            {
+                const auto* p = static_cast<const ggml_et_mul_mat_group_params*>(params);
+                const int32_t n = p->n_mats;
+                if (n < 0 || n > ET_MUL_MAT_GROUP_MAX) {
+                    return false;
+                }
+                ggml_et_uberkernel_add_range(srcs, p->src1);
+                for (int32_t i = 0; i < n; ++i) {
+                    ggml_et_uberkernel_add_range(srcs, p->src0[i]);
+                    ggml_et_uberkernel_add_range(dsts, p->dst[i]);
+                }
+                return true;
+            }
+        default:
+            return false;
+    }
+}
+
+static bool ggml_et_uberkernel_ranges_overlap(const ggml_et_uberkernel_addr_range& a,
+                                              const ggml_et_uberkernel_range& b) {
+    return a.addr < b.addr + b.bytes && b.addr < a.addr + a.bytes;
+}
+
 static size_t ggml_et_align_up(size_t value, size_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
@@ -411,6 +545,28 @@ static bool ggml_et_launch_uberkernel(ggml_backend_et_device_context* dev_ctx, c
                                               sync_error_check);
     }
 
+    // Thread-local rather than stack-local only to keep the two vectors' heap
+    // allocations alive across the ~350 appends of a decode graph.
+    thread_local std::vector<ggml_et_uberkernel_addr_range> srcs;
+    thread_local std::vector<ggml_et_uberkernel_addr_range> dsts;
+    bool describable = ggml_et_uberkernel_op_ranges(uberkernel_id, params, srcs, dsts) &&
+                       dsts.size() <= GGML_ET_UBERKERNEL_MAX_DST;
+    for (const auto& d : dsts) {
+        // A dst too large to describe in the instruction's 32-bit length cannot
+        // be published correctly. No decode tensor comes near this.
+        describable = describable && d.bytes <= 0xFFFFFFFFull;
+    }
+    if (!describable) {
+        // We cannot tell whether this op's output needs publishing, so fall
+        // back to a standalone launch, whose firmware cleanup publishes
+        // unconditionally.
+        if (!ggml_et_launch_uberkernel_segment(dev_ctx, uk_ctx)) {
+            return false;
+        }
+        return ggml_et_launch_kernel_internal(dev_ctx, kernel_name, params, params_size, shire_mask, enable_print,
+                                              sync_error_check);
+    }
+
     auto&        slot          = ggml_et_uberkernel_current_slot(uk_ctx);
     const size_t params_offset = ggml_et_align_up(slot.params_blob.size(), GGML_ET_UBERKERNEL_PARAM_ALIGN);
     if (params_offset > slot.params_blob.size()) {
@@ -420,12 +576,33 @@ static bool ggml_et_launch_uberkernel(ggml_backend_et_device_context* dev_ctx, c
     const std::byte* params_bytes = reinterpret_cast<const std::byte*>(params);
     slot.params_blob.insert(slot.params_blob.end(), params_bytes, params_bytes + params_size);
 
-    ggml_et_uberkernel_inst inst = {
-        uberkernel_id,
-        0,
-        static_cast<uint32_t>(params_offset),
-        static_cast<uint32_t>(params_size),
-    };
+    // Every op already queued whose output this op reads must publish that
+    // output. The producer is the one that has to act (it holds the dirty
+    // lines), and it only learns it has a consumer now, once the consumer is
+    // appended — hence the retroactive mark. Marking the producer also covers
+    // the consumer side for free: the eviction is executed by every hart, so
+    // the same sweep that writes the producer's lines back drops the stale
+    // copies held by the shires about to read them.
+    for (const auto& src : srcs) {
+        for (auto& prev : slot.insts) {
+            for (uint32_t d = 0; d < prev.num_dst; ++d) {
+                if (ggml_et_uberkernel_ranges_overlap(src, prev.dst[d])) {
+                    prev.publish_mask |= static_cast<uint16_t>(1u << d);
+                }
+            }
+        }
+    }
+
+    ggml_et_uberkernel_inst inst = {};
+    inst.kernel_id              = uberkernel_id;
+    inst.publish_mask           = 0;
+    inst.params_offset          = static_cast<uint32_t>(params_offset);
+    inst.params_size            = static_cast<uint32_t>(params_size);
+    inst.num_dst                = static_cast<uint32_t>(dsts.size());
+    for (size_t d = 0; d < dsts.size(); ++d) {
+        inst.dst[d].addr  = dsts[d].addr;
+        inst.dst[d].bytes = static_cast<uint32_t>(dsts[d].bytes);
+    }
     slot.insts.push_back(inst);
 
     // The whole segment runs under one launch, so it runs under one shire mask:
