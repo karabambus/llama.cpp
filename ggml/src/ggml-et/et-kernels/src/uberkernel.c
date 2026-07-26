@@ -65,8 +65,17 @@ extern int mul_mat_Q8_0_group_entry(struct ggml_et_mul_mat_group_params *, void 
 // other shires are still writing it.
 //
 // Algorithm: FLB elects one hart per shire; the elected harts count themselves
-// in via a global atomic; the last shire to arrive resets the counter and fans
-// FCC_1 credits out to every shire, releasing everyone.
+// in via a global atomic; the last shire to arrive resets the counter and
+// releases the root of a K-ary tree, and the release then propagates
+// shire-to-shire down that tree.
+//
+// The release is a tree because it is the serial part of the barrier and the
+// barrier runs ~299 times per token (once before every uberkernel instruction).
+// A flat release has ONE hart issue 2 fcc_send stores per active shire — 64 NoC
+// stores for a 32-shire launch — while ~2048 harts sit blocked in fcc_consume,
+// so the last shire released waits out all 64. In the tree each released shire
+// forwards to at most UBER_TREE_FANOUT children, so the longest release path is
+// 2*(1 + depth) stores: 8 instead of 64 at K=4, n=32.
 //
 // Uses FLB 0 and FCC_1. Kernels use FCC_0 for their intra-minion semaphores
 // (platform.h et_sem_post/wait), so the two do not collide.
@@ -75,6 +84,28 @@ extern int mul_mat_Q8_0_group_entry(struct ggml_et_mul_mat_group_params *, void 
 #ifndef SHIRE_MASTER
 #    define SHIRE_MASTER 32
 #endif
+
+// Children per shire in the release tree. Depth for n shires is
+// ceil(log_K(n*(K-1)+1)) - 1, so at n=32: K=2 -> 5, K=4 -> 3, K=8 -> 2. Higher K
+// trades a shorter path for more stores issued back-to-back by one hart. The
+// credit accounting below is K-agnostic (verified for K in 2..64 by
+// tools/uber_tree_barrier_check.py), so this is retunable without re-deriving it.
+#define UBER_TREE_FANOUT 4
+
+// The one hart per shire that forwards the release on to that shire's children.
+//
+// It MUST come from a fixed convention rather than from flbarrier()'s "last to
+// arrive" return value: flbarrier elects an arbitrary hart, and by the time the
+// release comes back that hart is not identifiable — every hart in the shire is
+// woken by the same pair of fcc_sends, so "was I the elected one?" has no answer
+// after the fact. hartid is (shire << 6) | (local_minion << 1) | thread (see
+// get_shire_id()/et_sem_post() in platform.h and etsoc/isa/hart.h), so the low 6
+// bits are the within-shire hart index and index 0 is local minion 0, thread 0.
+//
+// Local index 0 exists and participates in every shire this can run on: the FLB
+// match count above is the shire's FULL hart population, so all of them arrive,
+// and thread 0 is exactly the hart the THREAD_0 credit releases.
+#define UBER_IS_SHIRE_FORWARDER() (((get_hart_id()) & 0x3Fu) == 0u)
 
 // Cache-line aligned so the counter never shares a line with anything else, and pinned to
 // .data: linker.ld marks .bss NOLOAD, so nothing writes the zeros onto the device and a
@@ -114,6 +145,9 @@ static inline void __attribute__((always_inline)) uber_barrier_global(uint64_t s
     if (flbarrier(0, harts_in_shire - 1)) {
         // One hart per shire reaches here.
         if (uber_global_add_w(uber_barrier_count, 1) == num_active_shires - 1) {
+            // Reset BEFORE any fan-out: a shire released by the tree can finish its op
+            // and re-enter this barrier while the rest of the fan-out is still in
+            // flight, and it must find a zero counter.
             uber_global_swap_w(uber_barrier_count, 0);
             // The reset must be visible at the fabric before any hart it is
             // about to release can reach the NEXT barrier's amoaddg.w. Without
@@ -121,24 +155,83 @@ static inline void __attribute__((always_inline)) uber_barrier_global(uint64_t s
             // starts, so no hart ever observes prev == num_active_shires - 1 and
             // the release never fires: permanent deadlock.
             FENCE;
-            // Credit ONLY the shires this launch owns. A credit sent to a shire outside the
-            // mask is not discarded: it persists in that shire's FCC_1 counter, and the next
-            // kernel scheduled there consumes it as its own arrival and proceeds early. On a
-            // board shared with other teams that is their run we would be corrupting, not
-            // ours. Shire 32 is the master shire, whose MasterMinion firmware consumes FCC_1
-            // itself, so a blind 0..32 loop injects a credit straight into firmware's channel.
-            // Iterating the mask also keeps arrivals and releases balanced by construction.
-            for (uint64_t sid = 0; sid < 64; sid++) {
-                if (!((shire_mask >> sid) & 1ULL)) {
-                    continue;
-                }
-                fcc_send(sid, THREAD_0, FCC_1, 0xFFFFFFFF);
-                fcc_send(sid, THREAD_1, FCC_1, 0xFFFFFFFF);
+            // Wake only the ROOT of the tree — rank 0, i.e. the lowest set bit of the
+            // mask, which is inside the mask by construction. The root forwards on from
+            // there.
+            //
+            // Credit ONLY the shires this launch owns. A credit sent to a shire outside
+            // the mask is not discarded: it persists in that shire's FCC_1 counter, and
+            // the next kernel scheduled there consumes it as its own arrival and
+            // proceeds early. On a board shared with other teams that is their run we
+            // would be corrupting, not ours. Shire 32 is the master shire, whose
+            // MasterMinion firmware consumes FCC_1 itself, so any id not taken from the
+            // mask risks injecting a credit straight into firmware's channel.
+            //
+            // The empty-mask test is not reachable (with no active shire nothing calls
+            // this, and the counter could never match num_active_shires - 1 == ~0u
+            // anyway) but it is what keeps manual_ctzll's "no bit set" return of 64 from
+            // ever reaching fcc_send as a shire id.
+            if (shire_mask != 0ULL) {
+                const uint64_t root = (uint64_t) manual_ctzll(shire_mask);
+                fcc_send(root, THREAD_0, FCC_1, 0xFFFFFFFF);
+                fcc_send(root, THREAD_1, FCC_1, 0xFFFFFFFF);
+            }
+        }
+    }
+
+    // Resolve this shire's children while blocked anyway, so nothing but the stores
+    // themselves is left on the release path. Between the FLB match and fcc_consume the
+    // shire has fully arrived but the chip-wide release has not fired, so for every shire
+    // except a last-arriving root this is free.
+    //
+    // Rank r of a shire is its index among the mask's set bits; the shire of rank r
+    // forwards to ranks K*r+1 .. K*r+K, which partitions ranks 1..n-1 across the parents
+    // exactly once each. Together with the root's single credit that gives every active
+    // shire exactly one credit per barrier — under-crediting hangs, and over-crediting is
+    // worse than a hang: a surplus credit survives into the NEXT barrier, which then
+    // releases a shire early.
+    //
+    // The rank -> shire id map walks the mask itself instead of computing an id, so every
+    // value handed to fcc_send is a set bit of shire_mask by construction — that is what
+    // makes the mask-only rule hold structurally rather than by argument.
+    //
+    // `m &= m - 1` clears the lowest set bit, so after skipping first_child of them the
+    // set bits of m are exactly ranks first_child..n-1 in order; m running dry is what
+    // bounds the walk when the last row of the tree is partial (n not a power of K). At
+    // n == 1, first_child == 1 == n, so the root forwards to nobody and this degrades to
+    // the single-shire case sys-emu launches.
+    uint32_t child_sid[UBER_TREE_FANOUT];
+    uint32_t num_children = 0;
+
+    if (UBER_IS_SHIRE_FORWARDER()) {
+        const uint64_t rank        = (uint64_t) manual_popcountll(shire_mask & ((1ULL << shire_id) - 1ULL));
+        const uint64_t first_child = (uint64_t) UBER_TREE_FANOUT * rank + 1ULL;
+
+        if (first_child < num_active_shires) {
+            uint64_t m = shire_mask;
+            for (uint64_t skip = 0; skip < first_child; ++skip) {
+                m &= m - 1ULL;
+            }
+            while (num_children < UBER_TREE_FANOUT && m != 0ULL) {
+                child_sid[num_children++] = (uint32_t) manual_ctzll(m);
+                m &= m - 1ULL;
             }
         }
     }
 
     fcc_consume(FCC_1);
+
+    // fcc_consume is a bare volatile asm with NO "memory" clobber (etsoc/isa/utils.h), so
+    // nothing otherwise stops the compiler from hoisting the forwarding stores above the
+    // credit wait and releasing this subtree before this shire has been released itself.
+    __asm__ __volatile__("" ::: "memory");
+
+    // Forward before doing ANY other work: a forwarder that runs its share of the op
+    // first stalls its whole subtree and gives back the log-depth win.
+    for (uint32_t c = 0; c < num_children; ++c) {
+        fcc_send(child_sid[c], THREAD_0, FCC_1, 0xFFFFFFFF);
+        fcc_send(child_sid[c], THREAD_1, FCC_1, 0xFFFFFFFF);
+    }
 }
 
 //******************************************************************************
