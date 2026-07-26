@@ -45,6 +45,10 @@ foreach(KERNEL ${KERNELS})
     )
     target_include_directories(${KERNEL}.elf PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        # ggml-et-uberkernel-common.h (host/device shared instruction layout)
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        # the CMake-generated ggml-et-uberkernel-kernel-map.h
+        ${CMAKE_CURRENT_BINARY_DIR}
     )
     target_link_libraries(${KERNEL}.elf PRIVATE et-common-libs::cm-umode)
     # C-only flags — must not apply to .S files
@@ -80,6 +84,43 @@ foreach(KERNEL ${KERNELS})
         DEPENDS ${CHECK_SCRIPT}
         VERBATIM
     )
+endforeach()
+
+# --- Kernels linked into the uberkernel ---------------------------------------
+# Each supported kernel is compiled a second time, into its own object, with
+#   -Dentry_point=<kernel>_entry
+# so the dispatcher can call them all from one ELF without their entry symbols
+# colliding. The source is otherwise untouched: the code that runs inside the
+# uberkernel is the same code that runs in the standalone <kernel>.elf.
+add_dependencies(uberkernel.elf et-uberkernel-map)
+
+foreach(UK_KERNEL ${UBERKERNEL_SUPPORTED_KERNELS})
+    set(_obj uber_${UK_KERNEL})
+    add_library(${_obj} OBJECT src/${UK_KERNEL}.c)
+    target_compile_definitions(${_obj} PRIVATE "entry_point=${UK_KERNEL}_entry" ET_UBERKERNEL)
+    target_include_directories(${_obj} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_CURRENT_BINARY_DIR}
+    )
+    target_link_libraries(${_obj} PRIVATE et-common-libs::cm-umode)
+    # Must match the standalone kernel flags exactly, or the object linked into
+    # the uberkernel is not the code the standalone ELF was validated with.
+    target_compile_options(${_obj} PRIVATE
+        $<$<COMPILE_LANGUAGE:C>:-fno-zero-initialized-in-bss>
+        $<$<COMPILE_LANGUAGE:C>:-ffreestanding>
+        $<$<COMPILE_LANGUAGE:C>:-std=gnu99>
+        $<$<COMPILE_LANGUAGE:C>:-ffat-lto-objects>
+        $<$<COMPILE_LANGUAGE:C>:-mcmodel=medany>
+        $<$<COMPILE_LANGUAGE:C>:-mabi=lp64f>
+        $<$<COMPILE_LANGUAGE:C>:-march=rv64imf>
+        $<$<COMPILE_LANGUAGE:C>:-ffunction-sections>
+        $<$<COMPILE_LANGUAGE:C>:-fdata-sections>
+        $<$<COMPILE_LANGUAGE:C>:-O3>
+        $<$<COMPILE_LANGUAGE:C>:-g0>
+        $<$<COMPILE_LANGUAGE:C>:-nostdlib>
+    )
+    target_sources(uberkernel.elf PRIVATE $<TARGET_OBJECTS:${_obj}>)
 endforeach()
 
 # Print summary

@@ -464,6 +464,26 @@ static void ggml_backend_et_free(ggml_backend_t backend) {
         }
 
         ggml_et_unload_all_kernels(dev_ctx);
+
+        // Drain the stream before freeing the buffers the in-flight uberkernel
+        // launches are still reading from.
+        std::shared_ptr<rt::IRuntime> runtime = ggml_et_runtime();
+        if (runtime) {
+            runtime->waitForStream(dev_ctx->default_stream);
+            for (auto & slot : dev_ctx->uberkernel.slots) {
+                if (slot.device_insts) {
+                    runtime->freeDevice(dev_ctx->rtid, slot.device_insts);
+                    slot.device_insts = nullptr;
+                    slot.device_insts_capacity = 0;
+                }
+                if (slot.device_params) {
+                    runtime->freeDevice(dev_ctx->rtid, slot.device_params);
+                    slot.device_params = nullptr;
+                    slot.device_params_capacity = 0;
+                }
+                slot.has_pending = false;
+            }
+        }
     }
 
     delete et_ctx;
@@ -533,6 +553,99 @@ static void ggml_backend_et_synchronize(ggml_backend_t backend) {
     abort();
 }
 
+// A group of consecutive MUL_MAT nodes that share the same activation operand and write
+// disjoint outputs can be issued as one launch. Unlike ggml_can_fuse, which matches a
+// producer->consumer CHAIN, these are independent SIBLINGS: the decode graph emits the K/V
+// projections adjacently (Q is separated from them only by rope(Q)) and the FFN gate/up
+// projections adjacently. Fusing them removes a launch and a full-chip barrier without
+// changing any arithmetic.
+// RESHAPE/VIEW/PERMUTE/TRANSPOSE are real graph nodes but produce no launch (dispatch
+// treats them as metadata-only). A sibling scan must step over them exactly as dispatch
+// does, otherwise a reshape emitted between two projections hides a fusable pair.
+static bool ggml_et_node_is_metadata_only(const ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Collect a group of independent MUL_MATs that share an activation. Members need not be
+// literally adjacent -- only separated by metadata-only nodes. Returns the member count and
+// fills `out_idx`; `out_last` is the highest index consumed so the caller can advance past
+// the whole group (skipping the interleaved metadata nodes is safe: they emit no work).
+static int ggml_et_mul_mat_group_len(const struct ggml_cgraph * cgraph, int node_idx,
+                                     int * out_idx, int * out_last) {
+    // Kill-switch: the fusion must be provably result-identical to the separate launches,
+    // and the only way to show that is to run both on this backend and diff. Comparing
+    // against the CPU instead only measures Q8_0 quantisation error, which is present either way.
+    static const int disabled = getenv("GGML_ET_NO_MUL_MAT_GROUP") != nullptr;
+    if (disabled) {
+        return 0;
+    }
+
+    const ggml_tensor * first = cgraph->nodes[node_idx];
+
+    if (first->op != GGML_OP_MUL_MAT || !first->src[0] || !first->src[1]) {
+        return 0;
+    }
+    // Restricted to the decode shape this exists for: Q8_0 weights, F32 activation, N == 1.
+    // At N > 1 the register-blocked paths already amortise a weight row over many columns.
+    if (first->type != GGML_TYPE_F32 || first->src[0]->type != GGML_TYPE_Q8_0 ||
+        first->src[1]->type != GGML_TYPE_F32 || first->src[1]->ne[1] != 1) {
+        return 0;
+    }
+
+    int len = 1;
+    out_idx[0] = node_idx;
+    *out_last  = node_idx;
+
+    for (int j = node_idx + 1; j < cgraph->n_nodes && len < ET_MUL_MAT_GROUP_MAX; j++) {
+        const ggml_tensor * next = cgraph->nodes[j];
+
+        if (ggml_et_node_is_metadata_only(next)) {
+            // Always step over these. A metadata node computes nothing and reads no element
+            // data -- it only re-describes an existing tensor's shape and strides -- so
+            // running a later sibling before it cannot change any value. Rejecting the ones
+            // that reference a member is what previously blocked the K/V pair: the graph
+            // emits ggml_reshape_3d(K) between the K and V projections, and the reshape
+            // names K. It still runs after the producer that computed K either way.
+            continue;
+        }
+
+        if (next->op != GGML_OP_MUL_MAT || !next->src[0] || !next->src[1]) {
+            break;
+        }
+        // Same activation, same dtypes, and weights that differ only in row count.
+        if (next->src[1] != first->src[1] || next->type != GGML_TYPE_F32 ||
+            next->src[0]->type != GGML_TYPE_Q8_0 || next->src[0]->ne[0] != first->src[0]->ne[0]) {
+            break;
+        }
+        // Independence: a later member must not consume an earlier member's output, or the
+        // single launch would reorder a real dependency.
+        bool depends = false;
+        for (int m = 0; m < len; m++) {
+            if (next->src[0] == cgraph->nodes[out_idx[m]] || next->src[1] == cgraph->nodes[out_idx[m]]) {
+                depends = true;
+                break;
+            }
+        }
+        if (depends) {
+            break;
+        }
+
+        out_idx[len++] = j;
+        *out_last = j;
+    }
+
+    return len >= 2 ? len : 0;
+}
+
 static bool ggml_et_can_fuse(const struct ggml_cgraph * cgraph, int node_idx,
                              std::initializer_list<enum ggml_op> ops) {
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
@@ -583,6 +696,13 @@ static bool ggml_et_can_fuse(const struct ggml_cgraph * cgraph, int node_idx,
 static enum ggml_status ggml_backend_et_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_et_device_context * dev_ctx = (ggml_backend_et_device_context *)backend->device->context;
 
+    // Opens a fresh uberkernel segment: ggml_et_launch_kernel now accumulates
+    // supported ops instead of launching them, until end_graph flushes.
+    ggml_et_uberkernel_begin_graph(&dev_ctx->uberkernel);
+
+    int fused_groups = 0;
+    int fused_launches_saved = 0;
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
 
@@ -591,6 +711,23 @@ static enum ggml_status ggml_backend_et_graph_compute(ggml_backend_t backend, gg
         }
 
         // --- Fusion checks (before regular dispatch) ---
+        {
+            int group_idx[ET_MUL_MAT_GROUP_MAX];
+            int group_last = i;
+            const int group_len = ggml_et_mul_mat_group_len(cgraph, i, group_idx, &group_last);
+            if (group_len >= 2) {
+                fused_groups++;
+                fused_launches_saved += group_len - 1;
+                const ggml_tensor * group[ET_MUL_MAT_GROUP_MAX];
+                for (int g = 0; g < group_len; g++) {
+                    group[g] = cgraph->nodes[group_idx[g]];
+                }
+                ggml_et_op_mul_mat_group(dev_ctx, group, group_len);
+                i = group_last;  // advance past the group; interleaved nodes emit no work
+                continue;
+            }
+        }
+
         if (ggml_et_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
             ggml_et_op_rms_norm_mul(dev_ctx, node, cgraph->nodes[i + 1]);
             i++;  // skip the MUL node
@@ -679,10 +816,36 @@ static enum ggml_status ggml_backend_et_graph_compute(ggml_backend_t backend, gg
                 break;
 
             default:
+                ggml_et_uberkernel_abort_graph(&dev_ctx->uberkernel);
                 GGML_LOG_ERROR("ET: Unsupported operation in graph: %s", ggml_op_name(node->op));
                 return GGML_STATUS_FAILED;
         }
+
+        // A mid-graph segment flush can fail (allocation or launch). The ops
+        // after it would compute on inputs that were never produced, so stop.
+        if (ggml_et_uberkernel_failed(&dev_ctx->uberkernel)) {
+            ggml_et_uberkernel_abort_graph(&dev_ctx->uberkernel);
+            return GGML_STATUS_FAILED;
+        }
     }
+
+    if (!ggml_et_uberkernel_end_graph(dev_ctx)) {
+        ggml_et_uberkernel_abort_graph(&dev_ctx->uberkernel);
+        return GGML_STATUS_FAILED;
+    }
+
+    {
+        // Report each new peak rather than only the first graph. The first graph is warmup /
+        // prefill (N > 1), and the fusion is gated on N == 1, so a first-graph-only count
+        // structurally cannot observe decode -- which is the only regime we care about.
+        static int announced_max = -1;
+        if (fused_groups > announced_max) {
+            announced_max = fused_groups;
+            GGML_LOG_INFO("ET: mul_mat sibling fusion: %d groups fused, %d launches saved (peak so far)\n",
+                          fused_groups, fused_launches_saved);
+        }
+    }
+
 
     return GGML_STATUS_SUCCESS;
 }
@@ -1127,6 +1290,12 @@ ggml_backend_reg_t ggml_backend_et_reg(void) {
 	    dev_ctx->name = GGML_ET_NAME + std::to_string(i);
 	    dev_ctx->desc = "ET device " + std::to_string(i);
 	    dev_ctx->total_mem = static_cast<size_t>(prop.memorySize_);
+	    {
+		// Opt-OUT, not opt-in: the benchmark harness cannot set env vars,
+		// so fusion has to be the default and GGML_ET_UBERKERNEL=0 the escape.
+		const char * env = getenv("GGML_ET_UBERKERNEL");
+		dev_ctx->uberkernel_enabled = !(env && strcmp(env, "0") == 0);
+	    }
 	    // Add buffer type for device to device context.
 	    ggml_backend_et_buffer_type_context * bufty_ctx = new ggml_backend_et_buffer_type_context;
 	    bufty_ctx->devidx = i;
@@ -1141,6 +1310,22 @@ ggml_backend_reg_t ggml_backend_et_reg(void) {
 	    dev_ctx->default_stream = ggml_et_runtime()->createStream(rtid);
 
 		dev_ctx->trace_buffer = ggml_et_runtime()->mallocDevice(rtid, ET_TRACE_BUFFER_SIZE);
+
+	    // Pre-size each slot so the first graphs don't pay a grow/realloc cost.
+	    for (auto & slot : dev_ctx->uberkernel.slots) {
+		slot.insts.reserve(256);
+		slot.params_blob.reserve(1 << 20);
+		slot.device_insts_capacity  = 256 * sizeof(ggml_et_uberkernel_inst);
+		slot.device_params_capacity = 1 << 20;
+		slot.device_insts  = ggml_et_runtime()->mallocDevice(rtid, slot.device_insts_capacity);
+		slot.device_params = ggml_et_runtime()->mallocDevice(rtid, slot.device_params_capacity);
+		if (slot.device_insts == nullptr) {
+		    slot.device_insts_capacity = 0;
+		}
+		if (slot.device_params == nullptr) {
+		    slot.device_params_capacity = 0;
+		}
+	    }
 
 	    dev->context = dev_ctx;
 

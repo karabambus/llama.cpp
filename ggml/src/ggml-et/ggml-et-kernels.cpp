@@ -1,6 +1,7 @@
 #include "ggml-et-kernels.h"
 #include "ggml-impl.h"
 #include "ggml-et-kernels-embed.hpp"
+#include "ggml-et-uberkernel-kernel-map.h"
 #include <fstream>
 #include <cstdlib>
 #include <cstring>
@@ -95,9 +96,9 @@ bool ggml_et_load_kernel(ggml_backend_et_device_context* dev_ctx, const std::str
     }
 }
 
-bool ggml_et_launch_kernel(ggml_backend_et_device_context* dev_ctx, const std::string& kernel_name,
+static bool ggml_et_launch_kernel_internal(ggml_backend_et_device_context* dev_ctx, const std::string& kernel_name,
                           void* params, size_t params_size, uint64_t shire_mask, bool enable_print,
-                          bool sync_error_check) {
+                          bool sync_error_check, rt::EventId* out_event = nullptr) {
     std::shared_ptr<rt::IRuntime> runtime = ggml_et_runtime();
     if (!runtime) {
         GGML_LOG_ERROR("ET: Runtime not available for kernel launch\n");
@@ -153,8 +154,11 @@ bool ggml_et_launch_kernel(ggml_backend_et_device_context* dev_ctx, const std::s
             }
         }
 
-        runtime->kernelLaunch(dev_ctx->default_stream, kernel_id,
+        rt::EventId launch_event = runtime->kernelLaunch(dev_ctx->default_stream, kernel_id,
                              reinterpret_cast<std::byte*>(params), params_size, k_opts);
+        if (out_event) {
+            *out_event = launch_event;
+        }
 
         if(enable_print) {
             std::vector<std::byte> hostTraceBuf(ET_TRACE_BUFFER_SIZE);
@@ -192,6 +196,269 @@ bool ggml_et_launch_kernel(ggml_backend_et_device_context* dev_ctx, const std::s
         GGML_LOG_ERROR("ET: Failed to launch kernel %s: %s\n", kernel_name.c_str(), e.what());
         return false;
     }
+}
+
+//------------------------------------------------------------------------------
+// Uberkernel batching
+//
+// Ops that the uberkernel ELF can run inline are appended to the current
+// segment instead of being launched. The segment is flushed as ONE launch when
+// the graph ends, or earlier when an unsupported op forces a return to the
+// normal per-op path (that op still needs the previous ops' results, so the
+// segment must land first).
+//------------------------------------------------------------------------------
+
+static constexpr size_t GGML_ET_UBERKERNEL_PARAM_ALIGN = 64;
+
+static size_t ggml_et_align_up(size_t value, size_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+static size_t ggml_et_next_capacity(size_t current_capacity, size_t required_capacity) {
+    if (current_capacity == 0) {
+        return required_capacity;
+    }
+
+    size_t next_capacity = current_capacity;
+    while (next_capacity < required_capacity) {
+        next_capacity *= 2;
+    }
+
+    return next_capacity;
+}
+
+static ggml_backend_et_uberkernel_slot& ggml_et_uberkernel_current_slot(ggml_backend_et_uberkernel_context* uk_ctx) {
+    return uk_ctx->slots[uk_ctx->current_slot];
+}
+
+// Block until any launch still reading this slot has finished, so the host
+// vectors and device buffers behind it are safe to mutate or free.
+static void ggml_et_uberkernel_slot_wait(ggml_backend_et_uberkernel_slot& slot,
+                                         const std::shared_ptr<rt::IRuntime>& runtime) {
+    if (!slot.has_pending || !runtime) {
+        return;
+    }
+    runtime->waitForEvent(slot.pending_event);
+    slot.has_pending = false;
+}
+
+static void ggml_et_uberkernel_reset_segment(ggml_backend_et_uberkernel_context* uk_ctx) {
+    if (!uk_ctx) {
+        return;
+    }
+
+    uk_ctx->shire_mask = 0;
+    auto& slot = ggml_et_uberkernel_current_slot(uk_ctx);
+    // Both begin_graph and abort_graph land here. Either way the slot must be
+    // drained before its host buffers are cleared, or an in-flight DMA loses
+    // the memory it is reading from.
+    ggml_et_uberkernel_slot_wait(slot, ggml_et_runtime());
+    slot.insts.clear();
+    slot.params_blob.clear();
+}
+
+static bool ggml_et_uberkernel_ensure_slot_capacity(ggml_backend_et_uberkernel_slot& slot,
+                                                    ggml_backend_et_device_context* dev_ctx,
+                                                    size_t insts_size,
+                                                    size_t params_size) {
+    std::shared_ptr<rt::IRuntime> runtime = ggml_et_runtime();
+    if (!dev_ctx || !runtime) {
+        return false;
+    }
+
+    try {
+        if (slot.device_insts == nullptr || insts_size > slot.device_insts_capacity) {
+            const size_t new_capacity = ggml_et_next_capacity(slot.device_insts_capacity, insts_size);
+            if (slot.device_insts) {
+                runtime->freeDevice(dev_ctx->rtid, slot.device_insts);
+            }
+            slot.device_insts          = runtime->mallocDevice(dev_ctx->rtid, new_capacity);
+            slot.device_insts_capacity = slot.device_insts ? new_capacity : 0;
+        }
+
+        if (slot.device_params == nullptr || params_size > slot.device_params_capacity) {
+            const size_t new_capacity = ggml_et_next_capacity(slot.device_params_capacity, params_size);
+            if (slot.device_params) {
+                runtime->freeDevice(dev_ctx->rtid, slot.device_params);
+            }
+            slot.device_params          = runtime->mallocDevice(dev_ctx->rtid, new_capacity);
+            slot.device_params_capacity = slot.device_params ? new_capacity : 0;
+        }
+    } catch (const std::exception& e) {
+        GGML_LOG_ERROR("ET: Failed to resize uberkernel buffers: %s\n", e.what());
+        return false;
+    }
+
+    return slot.device_insts != nullptr && slot.device_params != nullptr;
+}
+
+void ggml_et_uberkernel_begin_graph(ggml_backend_et_uberkernel_context* uk_ctx) {
+    if (!uk_ctx) {
+        return;
+    }
+
+    uk_ctx->failed = false;
+    ggml_et_uberkernel_reset_segment(uk_ctx);
+}
+
+static bool ggml_et_launch_uberkernel_segment(ggml_backend_et_device_context* dev_ctx,
+                                              ggml_backend_et_uberkernel_context* uk_ctx) {
+    if (!uk_ctx || !dev_ctx) {
+        return false;
+    }
+
+    auto& slot = ggml_et_uberkernel_current_slot(uk_ctx);
+    if (slot.insts.empty()) {
+        return true;
+    }
+
+    std::shared_ptr<rt::IRuntime> runtime = ggml_et_runtime();
+    if (!runtime) {
+        GGML_LOG_ERROR("ET: Runtime not available for uberkernel commit\n");
+        uk_ctx->failed = true;
+        return false;
+    }
+
+    const size_t   insts_size  = slot.insts.size() * sizeof(ggml_et_uberkernel_inst);
+    const size_t   params_size = slot.params_blob.size();
+    const uint64_t shire_mask  = uk_ctx->shire_mask;
+    bool           ok          = false;
+
+    try {
+        if (!ggml_et_uberkernel_ensure_slot_capacity(slot, dev_ctx, insts_size, params_size)) {
+            GGML_LOG_ERROR("ET: Failed to allocate uberkernel device buffers\n");
+            uk_ctx->failed = true;
+            slot.insts.clear();
+            slot.params_blob.clear();
+            uk_ctx->shire_mask = 0;
+            return false;
+        }
+
+        // Fire-and-forget H2D + launch on default_stream: in-stream FIFO
+        // ordering already guarantees the kernel sees fully-uploaded buffers.
+        // The host source bytes stay valid because this slot is not touched
+        // again until pending_event fires.
+        runtime->memcpyHostToDevice(dev_ctx->default_stream, reinterpret_cast<const std::byte*>(slot.insts.data()),
+                                    slot.device_insts, insts_size, true);
+        runtime->memcpyHostToDevice(dev_ctx->default_stream, slot.params_blob.data(), slot.device_params, params_size,
+                                    true);
+
+        ggml_et_uberkernel_params params = {
+            static_cast<uint32_t>(slot.insts.size()),
+            static_cast<uint32_t>(sizeof(ggml_et_uberkernel_inst)),
+            reinterpret_cast<uint64_t>(slot.device_insts),
+            reinterpret_cast<uint64_t>(slot.device_params),
+        };
+
+        rt::EventId launch_event{};
+        ok = ggml_et_launch_kernel_internal(dev_ctx, "uberkernel", &params, sizeof(params), shire_mask, false, false,
+                                            &launch_event);
+        if (ok) {
+            // This launch is the last thing on default_stream that reads the
+            // slot's device buffers, so waiting on its event alone is enough
+            // to recycle the slot — no need to drain the whole stream.
+            slot.pending_event = launch_event;
+            slot.has_pending   = true;
+        }
+    } catch (const std::exception& e) {
+        GGML_LOG_ERROR("ET: Failed to commit uberkernel segment: %s\n", e.what());
+    }
+    uk_ctx->failed = !ok;
+
+    if (ok) {
+        uk_ctx->current_slot = (uk_ctx->current_slot + 1) % ggml_backend_et_uberkernel_context::SLOT_COUNT;
+        auto& next = ggml_et_uberkernel_current_slot(uk_ctx);
+        ggml_et_uberkernel_slot_wait(next, runtime);
+        next.insts.clear();
+        next.params_blob.clear();
+    } else {
+        slot.insts.clear();
+        slot.params_blob.clear();
+    }
+    uk_ctx->shire_mask = 0;
+    return ok;
+}
+
+void ggml_et_uberkernel_abort_graph(ggml_backend_et_uberkernel_context* uk_ctx) {
+    if (!uk_ctx) {
+        return;
+    }
+
+    uk_ctx->failed = false;
+    ggml_et_uberkernel_reset_segment(uk_ctx);
+}
+
+bool ggml_et_uberkernel_failed(const ggml_backend_et_uberkernel_context* uk_ctx) {
+    return uk_ctx && uk_ctx->failed;
+}
+
+static bool ggml_et_launch_uberkernel(ggml_backend_et_device_context* dev_ctx, const std::string& kernel_name,
+                                      void* params, size_t params_size, uint64_t shire_mask, bool enable_print,
+                                      bool sync_error_check) {
+    if (!dev_ctx) {
+        return false;
+    }
+
+    ggml_backend_et_uberkernel_context* uk_ctx = &dev_ctx->uberkernel;
+    const uint16_t uberkernel_id = ggml_et_uberkernel_kernel_id_from_name(kernel_name.c_str());
+    if (uberkernel_id == GGML_ET_UBERKERNEL_KERNEL_INVALID) {
+        // Not fusable: everything queued so far has to execute before this op
+        // reads its inputs.
+        if (!ggml_et_launch_uberkernel_segment(dev_ctx, uk_ctx)) {
+            return false;
+        }
+        return ggml_et_launch_kernel_internal(dev_ctx, kernel_name, params, params_size, shire_mask, enable_print,
+                                              sync_error_check);
+    }
+
+    auto&        slot          = ggml_et_uberkernel_current_slot(uk_ctx);
+    const size_t params_offset = ggml_et_align_up(slot.params_blob.size(), GGML_ET_UBERKERNEL_PARAM_ALIGN);
+    if (params_offset > slot.params_blob.size()) {
+        slot.params_blob.resize(params_offset);
+    }
+
+    const std::byte* params_bytes = reinterpret_cast<const std::byte*>(params);
+    slot.params_blob.insert(slot.params_blob.end(), params_bytes, params_bytes + params_size);
+
+    ggml_et_uberkernel_inst inst = {
+        uberkernel_id,
+        0,
+        static_cast<uint32_t>(params_offset),
+        static_cast<uint32_t>(params_size),
+    };
+    slot.insts.push_back(inst);
+
+    // The whole segment runs under one launch, so it runs under one shire mask:
+    // the first op's. Every op in this backend launches with 0xFFFFFFFF.
+    if (slot.insts.size() == 1) {
+        uk_ctx->shire_mask = shire_mask;
+    }
+
+    return true;
+}
+
+bool ggml_et_uberkernel_end_graph(ggml_backend_et_device_context* dev_ctx) {
+    if (!dev_ctx || !dev_ctx->uberkernel_enabled) {
+        return true;
+    }
+
+    return ggml_et_launch_uberkernel_segment(dev_ctx, &dev_ctx->uberkernel);
+}
+
+bool ggml_et_launch_kernel(ggml_backend_et_device_context* dev_ctx, const std::string& kernel_name,
+                          void* params, size_t params_size, uint64_t shire_mask, bool enable_print,
+                          bool sync_error_check) {
+    if (!dev_ctx) {
+        return false;
+    }
+
+    if (!dev_ctx->uberkernel_enabled) {
+        return ggml_et_launch_kernel_internal(dev_ctx, kernel_name, params, params_size, shire_mask, enable_print,
+                                              sync_error_check);
+    }
+
+    return ggml_et_launch_uberkernel(dev_ctx, kernel_name, params, params_size, shire_mask, enable_print,
+                                     sync_error_check);
 }
 
 void ggml_et_unload_kernel(ggml_backend_et_device_context* dev_ctx, const std::string& kernel_name) {

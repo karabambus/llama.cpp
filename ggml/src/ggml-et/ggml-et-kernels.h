@@ -32,6 +32,25 @@ bool ggml_et_launch_kernel(ggml_backend_et_device_context* dev_ctx,
                            bool enable_print = false,
                            bool sync_error_check = false);
 
+// Uberkernel segment lifecycle, driven by ggml_backend_et_graph_compute.
+//
+// Between begin_graph and end_graph, ggml_et_launch_kernel appends every
+// supported op to a segment rather than launching it; end_graph issues the
+// segment as a single launch. An op the uberkernel cannot run flushes the
+// segment first and then launches normally, so correctness never depends on
+// which ops are supported.
+void ggml_et_uberkernel_begin_graph(ggml_backend_et_uberkernel_context* uk_ctx);
+
+// Flush the pending segment. Returns false if the launch failed.
+bool ggml_et_uberkernel_end_graph(ggml_backend_et_device_context* dev_ctx);
+
+// Drop the pending segment (graph aborted). Waits out any in-flight launch
+// first so the discarded host buffers are not still being read.
+void ggml_et_uberkernel_abort_graph(ggml_backend_et_uberkernel_context* uk_ctx);
+
+// True if a mid-graph segment flush failed; the graph must then be abandoned.
+bool ggml_et_uberkernel_failed(const ggml_backend_et_uberkernel_context* uk_ctx);
+
 // Unload kernel from device and free resources
 // Safe to call even if kernel not loaded
 void ggml_et_unload_kernel(ggml_backend_et_device_context* dev_ctx,

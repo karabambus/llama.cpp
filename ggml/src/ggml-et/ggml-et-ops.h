@@ -40,6 +40,19 @@ struct ggml_et_binary_params {
     ggml_tensor dst;
 };
 
+#define ET_MUL_MAT_GROUP_MAX 3
+
+// A group of independent Q8_0 mul_mats sharing one activation operand, issued as a single
+// launch. Layout must match struct ggml_et_mul_mat_group_params in
+// et-kernels/src/mul_mat_Q8_0_group.c.
+struct ggml_et_mul_mat_group_params {
+    int32_t     n_mats;
+    int32_t     reserved;
+    ggml_tensor src0[ET_MUL_MAT_GROUP_MAX];
+    ggml_tensor src1;
+    ggml_tensor dst[ET_MUL_MAT_GROUP_MAX];
+};
+
 // Element map parameters for embarrassingly parallel binary operations (MUL, ADD, etc.)
 // Operation type is determined by dst->op (GGML_OP_MUL, GGML_OP_ADD, etc.)
 struct ggml_et_elmap_params {
@@ -162,6 +175,7 @@ bool ggml_et_op_mul(ggml_backend_et_device_context* dev_ctx, const ggml_tensor* 
 bool ggml_et_op_add(ggml_backend_et_device_context* dev_ctx, const ggml_tensor* node);
 bool ggml_et_op_sub(ggml_backend_et_device_context* dev_ctx, const ggml_tensor* node);
 bool ggml_et_op_mul_mat(ggml_backend_et_device_context* dev_ctx, const ggml_tensor* node);
+bool ggml_et_op_mul_mat_group(ggml_backend_et_device_context* dev_ctx, const ggml_tensor* const* nodes, int n_mats);
 bool ggml_et_op_mul_mat_id(ggml_backend_et_device_context* dev_ctx, const ggml_tensor* node);
 bool ggml_et_op_rope(ggml_backend_et_device_context* dev_ctx, const ggml_tensor* node);
 bool ggml_et_op_rms_norm(ggml_backend_et_device_context* dev_ctx, const ggml_tensor* node);

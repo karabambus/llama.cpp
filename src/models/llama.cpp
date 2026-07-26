@@ -61,6 +61,17 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
                 Vcur = ggml_add(ctx0, Vcur, model.layers[il].bv);
                 cb(Vcur, "Vcur", il);
             }
+            // Pin the three projections into the graph in creation order, before anything
+            // downstream of them is built. Without this the post-order DFS reaches Q's rope
+            // subtree before it reaches V, so the emitted order is mm(Q), rope(Q), mm(V),
+            // mm(K) and only V/K end up contiguous. The three read the same activation and
+            // write disjoint outputs, so a backend that can issue contiguous independent
+            // mul_mats as one launch gets all three instead of two. Visit order between
+            // independent siblings is unconstrained, so this changes no computed value.
+            ggml_build_forward_expand(gf, Qcur);
+            ggml_build_forward_expand(gf, Kcur);
+            ggml_build_forward_expand(gf, Vcur);
+
             Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
             Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
